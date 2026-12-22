@@ -126,7 +126,7 @@ use crate::error::{DocError, Result};
 use crate::model::SourceToken;
 use crate::plugin::FormatPlugin;
 
-use super::{escape_xml_text, Edit, EntryPayload, open_zip, pair_map, rewrite_zip, WritebackReport};
+use super::{escape_xml_text, Edit, EntryPayload, pair_map, rewrite_zip, WritebackReport};
 
 /// docx 双语回写：见模块级文档。`pairs` 的 id 与
 /// [`crate::emit::to_translation_units`] 同口径（块 `p{页}-b{块序}`、表格格
@@ -147,20 +147,14 @@ pub fn writeback_docx(
     // 回写消费的是 item 块流与旁路槽位表信物，快路径行块不携信物、无法逐位
     // 寻址，零信号文档也必须走结构路径）。单元流取全量：段落单元 + 表格格
     // 单元按文档序交错（格单元由信物拆分寻址格槽位，见模块头对齐口径）。
-    let (raw, sidecar) = DocxRawBackend::default()
+    let (raw, sidecar, xml) = DocxRawBackend::default()
         .with_structure_mode(StructureMode::Semantic)
         .parse_with_spans(in_path)?;
     let doc = OfficePlugin::default().assemble(&raw);
     let units = crate::emit::to_translation_units(&doc);
     let map = pair_map(pairs);
 
-    // 第二遍：原 XML 字节照常另读（编辑拼装基底）；可翻译位由槽位表按单元
-    // 信物解析（旧独立扫描器 scan_slots 已割接删除，见 slots_from_sidecar）。
-    // 这次 open_zip 只为读 document.xml（1-2 次条目定位 seek），保持文件
-    // 路径不整读——≤64MB 整读 Cursor 的优化在 rewrite_zip 内部做。
-    let mut zip = open_zip(in_path)?;
-    let xml = crate::backends::office::zip_read_str(&mut zip, "word/document.xml")?
-        .ok_or_else(|| DocError::corrupt("missing word/document.xml"))?;
+    // 直接复用 parse_with_spans 读取的 document.xml，省去二次 open_zip 与 XML 解压。
     let slots = slots_from_sidecar(&units, &sidecar, &xml);
     let body_close = docx_body_close(&xml);
 
@@ -217,18 +211,14 @@ pub fn writeback_docx_alternating(
 
     // A. 与 writeback_docx 同一套解析 + 槽位寻址 + 编辑（锚点体系不变）；策略
     //    固定 TranslationOnly——译文段 = 该段全部命中单元的纯译文渲染。
-    let (raw, sidecar) = DocxRawBackend::default()
+    let (raw, sidecar, xml) = DocxRawBackend::default()
         .with_structure_mode(StructureMode::Semantic)
         .parse_with_spans(in_path)?;
     let doc = OfficePlugin::default().assemble(&raw);
     let units = crate::emit::to_translation_units(&doc);
     let map = pair_map(pairs);
 
-    // 这次 open_zip 只为读 document.xml（1-2 次条目定位 seek），保持文件
-    // 路径不整读——≤64MB 整读 Cursor 的优化在 rewrite_zip 内部做。
-    let mut zip = open_zip(in_path)?;
-    let xml = crate::backends::office::zip_read_str(&mut zip, "word/document.xml")?
-        .ok_or_else(|| DocError::corrupt("missing word/document.xml"))?;
+    // 直接复用 parse_with_spans 读取的 document.xml，省去二次 open_zip 与 XML 解压。
     let slots = slots_from_sidecar(&units, &sidecar, &xml);
     let mut report = WritebackReport::default();
     let edits = translation_only_edits(&xml, &slots, &units, &map, &mut report);
@@ -1072,6 +1062,7 @@ fn assemble_alternating(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::writeback::open_zip;
     use std::io::{Read as _, Write as _};
     use std::path::PathBuf;
 
@@ -1646,8 +1637,7 @@ mod tests {
             ("p0-b0-r0c0".to_string(), "[外格]".to_string()).into(),
             ("p0-b0-r0c1".to_string(), "[普通格]".to_string()).into(),
         ];
-        let xml = entry_str(&in_path, "word/document.xml");
-        let (_raw, sidecar) = DocxRawBackend::default()
+        let (_raw, sidecar, xml) = DocxRawBackend::default()
             .with_structure_mode(StructureMode::Semantic)
             .parse_with_spans(&in_path)
             .unwrap();
@@ -2469,8 +2459,7 @@ mod tests {
         for (name, xml) in fixtures {
             let path = dir.join(format!("{name}.docx"));
             build_docx(&path, xml);
-            let xml_str = entry_str(&path, "word/document.xml");
-            let (raw, sidecar) = DocxRawBackend::default()
+            let (raw, sidecar, xml_str) = DocxRawBackend::default()
                 .with_structure_mode(StructureMode::Semantic)
                 .parse_with_spans(&path)
                 .unwrap();
@@ -2505,7 +2494,7 @@ mod tests {
         let in_path = dir.join("in.docx");
         build_docx(&in_path, TABLE_DOC_XML);
 
-        let (raw, sidecar) = DocxRawBackend::default()
+        let (raw, sidecar, _) = DocxRawBackend::default()
             .with_structure_mode(StructureMode::Semantic)
             .parse_with_spans(&in_path)
             .unwrap();
@@ -2783,7 +2772,7 @@ mod tests {
         );
         // 镜像生产解析（writeback 强制 Semantic）：软 br 的 \n 与 tab 的 \t
         // 是段内占位、不产块（flat 快路径才会按行拆——语义路径一括号一单元）
-        let (raw, _) = DocxRawBackend::default()
+        let (raw, _, _) = DocxRawBackend::default()
             .with_structure_mode(StructureMode::Semantic)
             .parse_with_spans(&in_path)
             .unwrap();

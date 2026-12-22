@@ -42,39 +42,99 @@ fn escape_md_cell(s: &str) -> String {
     s.replace('|', "\\|")
 }
 
+fn push_md_cell_escaped(out: &mut String, s: &str) {
+    if !s.as_bytes().contains(&b'|') {
+        out.push_str(s);
+        return;
+    }
+    let mut start = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if b == b'|' {
+            out.push_str(&s[start..i]);
+            out.push_str("\\|");
+            start = i + 1;
+        }
+    }
+    out.push_str(&s[start..]);
+}
+
 fn table_md(rows: &[Vec<String>]) -> String {
-    // 单元格统一过转义（现状未转义是缺陷：原文格含 `|` 时表格同样会被撕裂）
-    let escaped: Vec<Vec<String>> = rows
+    if rows.is_empty() {
+        return String::new();
+    }
+    let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let cap: usize = rows
         .iter()
-        .map(|r| r.iter().map(|c| escape_md_cell(c)).collect())
-        .collect();
-    table_rows_md(&escaped)
+        .map(|r| r.iter().map(|c| c.len() + 3).sum::<usize>() + 4)
+        .sum::<usize>()
+        + width * 6
+        + 4;
+    let mut out = String::with_capacity(cap);
+    // 表头行
+    out.push('|');
+    for c in 0..width {
+        out.push(' ');
+        if let Some(s) = rows[0].get(c) {
+            push_md_cell_escaped(&mut out, s);
+        }
+        out.push_str(" |");
+    }
+    // 分隔行
+    out.push_str("\n|");
+    for _ in 0..width {
+        out.push_str(" --- |");
+    }
+    // 数据行
+    for r in &rows[1..] {
+        out.push_str("\n|");
+        for c in 0..width {
+            out.push(' ');
+            if let Some(s) = r.get(c) {
+                push_md_cell_escaped(&mut out, s);
+            }
+            out.push_str(" |");
+        }
+    }
+    out
 }
 
 /// 按已就绪（已转义）的单元格网格渲染 Markdown 表格：补齐短行、首行 +
-/// 分隔行。[`table_md`]（原文渲染）与双语回写的译后网格共用。
+/// 分隔行。双语回写的译后网格共用。
 fn table_rows_md(rows: &[Vec<String>]) -> String {
     if rows.is_empty() {
         return String::new();
     }
     let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    let norm: Vec<Vec<String>> = rows
+    let cap: usize = rows
         .iter()
-        .map(|r| {
-            let mut v = r.clone();
-            while v.len() < width {
-                v.push(String::new());
-            }
-            v
-        })
-        .collect();
-    let cell = |r: &[String]| format!("| {} |", r.join(" | "));
-    let mut out = vec![cell(&norm[0])];
-    out.push(format!("| {} |", vec!["---"; width].join(" | ")));
-    for r in &norm[1..] {
-        out.push(cell(r));
+        .map(|r| r.iter().map(|c| c.len() + 3).sum::<usize>() + 4)
+        .sum::<usize>()
+        + width * 6
+        + 4;
+    let mut out = String::with_capacity(cap);
+    out.push('|');
+    for c in 0..width {
+        out.push(' ');
+        if let Some(s) = rows[0].get(c) {
+            out.push_str(s);
+        }
+        out.push_str(" |");
     }
-    out.join("\n")
+    out.push_str("\n|");
+    for _ in 0..width {
+        out.push_str(" --- |");
+    }
+    for r in &rows[1..] {
+        out.push_str("\n|");
+        for c in 0..width {
+            out.push(' ');
+            if let Some(s) = r.get(c) {
+                out.push_str(s);
+            }
+            out.push_str(" |");
+        }
+    }
+    out
 }
 
 fn block_md(b: &crate::model::Block) -> String {
@@ -98,7 +158,7 @@ fn block_md(b: &crate::model::Block) -> String {
         }
         BlockKind::Code => format!(
             "```{}\n{}\n```",
-            b.lang.clone().unwrap_or_default(),
+            b.lang.as_deref().unwrap_or(""),
             b.content
         ),
         BlockKind::Table => b
@@ -174,10 +234,41 @@ pub fn to_gfm(doc: &Document) -> String {
 }
 
 fn escape_gfm_cell(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('|', "\\|")
-        .replace('\n', "<br>")
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| matches!(b, b'|' | b'\r' | b'\n')) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'|' => {
+                out.push_str(&s[start..i]);
+                out.push_str("\\|");
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                out.push_str(&s[start..i]);
+                out.push_str("<br>");
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                start = i;
+            }
+            b'\n' => {
+                out.push_str(&s[start..i]);
+                out.push_str("<br>");
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&s[start..]);
+    out
 }
 
 fn gfm_code_fence(lang: Option<&str>, content: &str) -> String {

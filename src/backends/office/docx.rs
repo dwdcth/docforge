@@ -92,11 +92,19 @@ impl DocxRawBackend {
     }
 
     /// [`ParseCapability::parse`] 的旁路增强：同一遍解析顺带产出回写槽位表
-    /// [`DocxSlotSidecar`]。RawDoc 与 `parse` 逐字节一致（发号只加信物字段、
-    /// 不改任何既有行为）；槽位表供 docx 回写器按 [`SourceToken`] 区间寻址，
-    /// 替代独立的二次 XML 扫描（影子割接见 `writeback/docx.rs`）。crate 内用：
-    /// 槽位表是 docx 回写专属契约，不进公共 API 面。
-    pub(crate) fn parse_with_spans(&self, path: &Path) -> Result<(RawDoc, DocxSlotSidecar)> {
+    /// [`DocxSlotSidecar`] 与已读取的 `word/document.xml`（供回写侧免二次开包解压）。
+    pub(crate) fn parse_with_spans(
+        &self,
+        path: &Path,
+    ) -> Result<(RawDoc, DocxSlotSidecar, String)> {
+        self.parse_internal(path, true)
+    }
+
+    fn parse_internal(
+        &self,
+        path: &Path,
+        record_slots: bool,
+    ) -> Result<(RawDoc, DocxSlotSidecar, String)> {
         let mut zip = super::open_zip(path)?;
 
         let xml = zip_read_str(&mut zip, "word/document.xml")?
@@ -121,7 +129,7 @@ impl DocxRawBackend {
             .map(|x| parse_styles_heading_map(&x))
             .unwrap_or_default();
 
-        let (nodes, sidecar) = docx_raw_text_with_slots(&xml, &numbering, &styles)?;
+        let (nodes, sidecar) = docx_raw_text_with_slots(&xml, &numbering, &styles, record_slots)?;
 
         // 内嵌图（opt-in）：rels 只在需要时读；按部件名去重（同 Python `media_seen`），
         // 去重先于「是否过小」判定——同一张太小的图不会被二次尝试。
@@ -192,6 +200,7 @@ impl DocxRawBackend {
                 ..Default::default()
             },
             sidecar,
+            xml,
         ))
     }
 }
@@ -204,7 +213,7 @@ impl ParseCapability for DocxRawBackend {
         &["docx"]
     }
     fn parse(&self, path: &Path) -> Result<RawDoc> {
-        self.parse_with_spans(path).map(|(raw, _)| raw)
+        self.parse_internal(path, false).map(|(raw, _, _)| raw)
     }
 }
 
@@ -283,7 +292,7 @@ fn region_texts(xml: &str) -> Result<Vec<String>> {
                     // extract_para 内部消费到 `</w:p>`，嵌套段（文本框）不会重复计数；
                     // 区域部件不发号（p_start 传 0，字节位就地丢弃）
                     if let Ok((t, _props, _rids, _spans)) =
-                        extract_para(&mut reader, &HashMap::new(), 0)
+                        extract_para(&mut reader, &HashMap::new(), 0, false)
                     {
                         let trimmed = t.trim();
                         if !trimmed.is_empty() {
@@ -334,16 +343,18 @@ fn docx_raw_text(
     numbering: &Numbering,
     styles: &HashMap<String, u8>,
 ) -> Result<Vec<DocxNode>> {
-    docx_raw_text_with_slots(xml, numbering, styles)
+    docx_raw_text_with_slots(xml, numbering, styles, false)
         .map(|(nodes, _sidecar)| nodes)
 }
 
 /// [`docx_raw_text`] 的旁路增强：同一遍扫描顺带发号产 [`DocxSlotSidecar`]
-/// （发号规则见类型文档；只加信物/槽位记录，不改任何提取行为）。
+/// （`record_slots = false` 时仍保持 `source_token` 发号与 `parse_with_spans`
+/// 逐字节一致，仅跳过 span Vec 与 sidecar 槽位分配，加速纯解析路径）。
 fn docx_raw_text_with_slots(
     xml: &str,
     numbering: &Numbering,
     styles: &HashMap<String, u8>,
+    record_slots: bool,
 ) -> Result<(Vec<DocxNode>, DocxSlotSidecar)> {
     let mut reader = Reader::from_str(xml);
     // 不裁剪文本：空白由消费者 trim（实体两侧空格需保留，见 GeneralRef 分支）。
@@ -352,6 +363,7 @@ fn docx_raw_text_with_slots(
     let mut buf = Vec::new();
     let mut nodes: Vec<DocxNode> = Vec::new();
     let mut sidecar = DocxSlotSidecar::default();
+    let mut next_slot: u32 = 0;
 
     // 找到 <w:body>
     loop {
@@ -375,10 +387,24 @@ fn docx_raw_text_with_slots(
                 let name = e.name().local_name();
                 let name = name.as_ref();
                 if name == super::tags::W_P {
-                    let (t, props, rids, spans) = extract_para(&mut reader, styles, pos_before)?;
-                    let trimmed = t.trim().to_string();
-                    if !trimmed.is_empty() {
-                        let token = sidecar.issue_para(spans, t);
+                    let (t, props, rids, spans) =
+                        extract_para(&mut reader, styles, pos_before, record_slots)?;
+                    let trim_len = t.trim().len();
+                    if trim_len > 0 {
+                        let token = if record_slots {
+                            let tok = sidecar.issue_para(spans, t.clone());
+                            next_slot = sidecar.slots.len() as u32;
+                            tok
+                        } else {
+                            let tok = SourceToken { first_slot: next_slot, slot_count: 1 };
+                            next_slot = next_slot.saturating_add(1);
+                            tok
+                        };
+                        let trimmed = if trim_len == t.len() {
+                            t
+                        } else {
+                            t.trim().to_string()
+                        };
                         let mut item = raw_item(trimmed, &props, numbering);
                         item.source_token = Some(token);
                         nodes.push(DocxNode::Item(item));
@@ -387,19 +413,34 @@ fn docx_raw_text_with_slots(
                         nodes.push(DocxNode::ImageRids(rids));
                     }
                 } else if name == super::tags::W_TBL {
-                    let (rows, rids, cells) = extract_table_rows(&mut reader, styles)?;
+                    let (rows, rids, cells, cell_count) =
+                        extract_table_rows(&mut reader, styles, record_slots)?;
                     if !rows.is_empty() {
                         let mut item = super::table_item(rows);
-                        // 表格项信物 = 其候选格的连续槽位区间（merge 表达格合并；
-                        // 全空格表 → None = 不发号，格单元自然无位）
-                        item.source_token = sidecar.issue_cells(cells);
+                        if record_slots {
+                            item.source_token = sidecar.issue_cells(cells);
+                            next_slot = sidecar.slots.len() as u32;
+                        } else if cell_count > 0 {
+                            let first = next_slot;
+                            let count = cell_count.min(u16::MAX as usize) as u16;
+                            item.source_token = Some(SourceToken { first_slot: first, slot_count: count });
+                            next_slot = next_slot.saturating_add(cell_count as u32);
+                        }
                         nodes.push(DocxNode::Item(item));
                     }
                     if !rids.is_empty() {
                         nodes.push(DocxNode::ImageRids(rids));
                     }
                 } else if name == super::tags::W_SDT {
-                    extract_sdt_items(&mut reader, &mut nodes, numbering, styles, &mut sidecar)?;
+                    extract_sdt_items(
+                        &mut reader,
+                        &mut nodes,
+                        numbering,
+                        styles,
+                        &mut sidecar,
+                        &mut next_slot,
+                        record_slots,
+                    )?;
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -578,6 +619,8 @@ fn extract_sdt_items<R: std::io::BufRead>(
     numbering: &Numbering,
     styles: &HashMap<String, u8>,
     sidecar: &mut DocxSlotSidecar,
+    next_slot: &mut u32,
+    record_slots: bool,
 ) -> Result<()> {
     let mut buf = Vec::new();
     let mut depth = 1;
@@ -587,10 +630,24 @@ fn extract_sdt_items<R: std::io::BufRead>(
             Ok(Event::Start(ref e)) => {
                 depth += 1;
                 if e.name().local_name().as_ref() == super::tags::W_P {
-                    let (t, props, rids, spans) = extract_para(reader, styles, pos_before)?;
-                    let trimmed = t.trim().to_string();
-                    if !trimmed.is_empty() {
-                        let token = sidecar.issue_para(spans, t);
+                    let (t, props, rids, spans) =
+                        extract_para(reader, styles, pos_before, record_slots)?;
+                    let trim_len = t.trim().len();
+                    if trim_len > 0 {
+                        let token = if record_slots {
+                            let tok = sidecar.issue_para(spans, t.clone());
+                            *next_slot = sidecar.slots.len() as u32;
+                            tok
+                        } else {
+                            let tok = SourceToken { first_slot: *next_slot, slot_count: 1 };
+                            *next_slot = next_slot.saturating_add(1);
+                            tok
+                        };
+                        let trimmed = if trim_len == t.len() {
+                            t
+                        } else {
+                            t.trim().to_string()
+                        };
                         let mut item = raw_item(trimmed, &props, numbering);
                         item.source_token = Some(token);
                         nodes.push(DocxNode::Item(item));
@@ -682,6 +739,7 @@ fn extract_para<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     styles: &HashMap<String, u8>,
     p_start: usize,
+    record_slots: bool,
 ) -> Result<(String, ParaProps, Vec<String>, ParaSpans)> {
     let mut out = String::new();
     let mut props = ParaProps::default();
@@ -812,8 +870,10 @@ fn extract_para<R: std::io::BufRead>(
                 let local = local.as_ref();
                 if local == super::tags::W_T {
                     in_t = false;
-                    if let Some(open) = wt_open.take() {
-                        spans.wt_spans.push((open, bpos(reader)));
+                    if record_slots {
+                        if let Some(open) = wt_open.take() {
+                            spans.wt_spans.push((open, bpos(reader)));
+                        }
                     }
                 } else if local == TAG_RPR {
                     if let Some(s) = run_rpr_open.take() {
@@ -879,19 +939,23 @@ fn extract_para<R: std::io::BufRead>(
                     let raw = e.xml10_content();
                     if let Ok(t) = quick_xml::escape::unescape(&raw) {
                         out.push_str(&t);
-                        // 主导选举：run 内可见字符计数（解码后口径）
-                        run_chars += t.chars().count();
+                        if record_slots {
+                            run_chars += t.chars().count();
+                        }
                     }
-                    spans.text_spans.push((span_start, bpos(reader)));
+                    if record_slots {
+                        spans.text_spans.push((span_start, bpos(reader)));
+                    }
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
                 if in_t {
                     let span_start = pos_before;
                     super::push_general_ref(&mut out, e);
-                    // 命名实体至多展开为短串，按一个可见字形计（选举只比相对占比）
-                    run_chars += 1;
-                    spans.text_spans.push((span_start, bpos(reader)));
+                    if record_slots {
+                        run_chars += 1;
+                        spans.text_spans.push((span_start, bpos(reader)));
+                    }
                 }
             }
             Ok(Event::CData(ref e)) => {
@@ -899,8 +963,10 @@ fn extract_para<R: std::io::BufRead>(
                     let span_start = pos_before;
                     // CDATA 内容不含实体，直接取字符串
                     out.push_str(e.as_ref());
-                    run_chars += e.as_ref().chars().count();
-                    spans.text_spans.push((span_start, bpos(reader)));
+                    if record_slots {
+                        run_chars += e.as_ref().chars().count();
+                        spans.text_spans.push((span_start, bpos(reader)));
+                    }
                 }
             }
             Err(e) => return Err(DocError::corrupt(format!("XML para parse error: {e}"))),
@@ -1314,9 +1380,6 @@ fn heading_level_from_style(id: &str) -> Option<u8> {
     Some(n.clamp(1, 9))
 }
 
-/// `extract_table_rows` 的返回形态（clippy type_complexity 别名）。
-type TableRowsWithSlots = (Vec<Vec<String>>, Vec<String>, Vec<DocxCellSlot>);
-
 /// 提取 `<w:tbl>` 的行列结构，处理嵌套表；顺带记录本表**直接格**的候选格
 /// 槽位（trim 非空 `w:tc`，文档序——嵌套表的格由递归消费、就地丢弃，其段落
 /// 已按解析侧口径展平进所在格文本）。
@@ -1324,7 +1387,8 @@ type TableRowsWithSlots = (Vec<Vec<String>>, Vec<String>, Vec<DocxCellSlot>);
 fn extract_table_rows<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     styles: &HashMap<String, u8>,
-) -> Result<TableRowsWithSlots> {
+    record_slots: bool,
+) -> Result<(Vec<Vec<String>>, Vec<String>, Vec<DocxCellSlot>, usize)> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
     let mut current_cell = String::new();
@@ -1335,6 +1399,7 @@ fn extract_table_rows<R: std::io::BufRead>(
     let mut rids: Vec<String> = Vec::new();
     // 本表直接格的槽位原料（与文本累积同序同判定）
     let mut cells: Vec<DocxCellSlot> = Vec::new();
+    let mut cell_count = 0usize;
     let mut tc_start = 0usize;
     let mut cell_paras: Vec<DocxParaSlot> = Vec::new();
     let mut cell_has_nested = false;
@@ -1352,35 +1417,37 @@ fn extract_table_rows<R: std::io::BufRead>(
                         // extract_para 在内部消费了 </w:p>，需补偿深度；
                         // 单元格内的段落不参与标题/列表判定（只在正文层有意义）
                         let (t, _props, inner_rids, spans) =
-                            extract_para(reader, styles, pos_before)?;
+                            extract_para(reader, styles, pos_before, record_slots)?;
                         tbl_depth -= 1;
                         extend_rids(&mut rids, inner_rids);
-                        if !t.trim().is_empty() {
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
                             if cell_has_content {
                                 current_cell.push('\n');
                             }
-                            current_cell.push_str(t.trim());
+                            current_cell.push_str(trimmed);
                             cell_has_content = true;
                         }
-                        // 段位照常收（写入用；与回写侧旧扫描同口径：不按 trim 过滤）
-                        cell_paras.push(DocxParaSlot {
-                            start: spans.start,
-                            end: spans.end,
-                            text: t,
-                            ppr: spans.ppr,
-                            text_spans: spans.text_spans,
-                            wt_spans: spans.wt_spans,
-                            dominant_rpr_span: spans.dominant_rpr_span,
-                            has_non_text_inline: spans.has_non_text_inline,
-                            inner_content: spans.inner_content,
-                        });
+                        if record_slots {
+                            cell_paras.push(DocxParaSlot {
+                                start: spans.start,
+                                end: spans.end,
+                                text: t,
+                                ppr: spans.ppr,
+                                text_spans: spans.text_spans,
+                                wt_spans: spans.wt_spans,
+                                dominant_rpr_span: spans.dominant_rpr_span,
+                                has_non_text_inline: spans.has_non_text_inline,
+                                inner_content: spans.inner_content,
+                            });
+                        }
                         continue;
                     }
                     super::tags::W_TBL => {
                         // 嵌套表：递归提取，其内部也消费了 </w:tbl>（其格槽位
                         // 就地丢弃——嵌套段落已展平进所在格文本，不是独立位）
-                        let (nested, nested_rids, _nested_cells) =
-                            extract_table_rows(reader, styles)?;
+                        let (nested, nested_rids, _nested_cells, _nested_count) =
+                            extract_table_rows(reader, styles, false)?;
                         tbl_depth -= 1;
                         extend_rids(&mut rids, nested_rids);
                         cell_has_nested = true;
@@ -1427,21 +1494,23 @@ fn extract_table_rows<R: std::io::BufRead>(
                     }
                     super::tags::W_TC => {
                         // 单元格结束：保存内容
+                        let trimmed = current_cell.trim();
                         if cell_has_content {
-                            current_row.push(current_cell.trim().to_string());
+                            current_row.push(trimmed.to_string());
                         } else {
                             current_row.push(String::new());
                         }
-                        // 候选格（trim 非空）登记槽位；空格丢弃（单元流同样不发）
-                        let text = current_cell.trim().to_string();
-                        if !text.is_empty() {
-                            cells.push(DocxCellSlot {
-                                start: tc_start,
-                                end: bpos(reader),
-                                text,
-                                paras: std::mem::take(&mut cell_paras),
-                                has_nested_table: cell_has_nested,
-                            });
+                        if !trimmed.is_empty() {
+                            cell_count += 1;
+                            if record_slots {
+                                cells.push(DocxCellSlot {
+                                    start: tc_start,
+                                    end: bpos(reader),
+                                    text: trimmed.to_string(),
+                                    paras: std::mem::take(&mut cell_paras),
+                                    has_nested_table: cell_has_nested,
+                                });
+                            }
                         }
                         cell_paras.clear();
                         cell_has_nested = false;
@@ -1457,7 +1526,7 @@ fn extract_table_rows<R: std::io::BufRead>(
         }
         buf.clear();
     }
-    Ok((rows, rids, cells))
+    Ok((rows, rids, cells, cell_count))
 }
 
 #[cfg(test)]
@@ -2321,8 +2390,8 @@ mod tests {
             r#"<w:sdt><w:sdtContent><w:p><w:r><w:t>控件段落。</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
             r#"</w:body>"#
         );
-        let (nodes, sidecar) = docx_raw_text_with_slots(xml, &Numbering::default(), &HashMap::new())
-            .unwrap();
+        let (nodes, sidecar) =
+            docx_raw_text_with_slots(xml, &Numbering::default(), &HashMap::new(), true).unwrap();
 
         // item 序 = [普通段, 标题, 表格, sdt 段]；信物按序发号
         let tokens: Vec<_> = nodes
@@ -2389,7 +2458,7 @@ mod tests {
     /// 单段文档 → 该段的段落槽位（缺陷①/②采集断言的便捷入口）。
     fn solo_para_slot(xml: &str) -> DocxParaSlot {
         let (_, sidecar) =
-            docx_raw_text_with_slots(xml, &Numbering::default(), &HashMap::new()).unwrap();
+            docx_raw_text_with_slots(xml, &Numbering::default(), &HashMap::new(), true).unwrap();
         match sidecar.slots.into_iter().next() {
             Some(DocxSlot::Para(p)) => p,
             other => panic!("应有且仅有一个段落槽位，得到 {other:?}"),
@@ -2674,7 +2743,7 @@ mod styles_map_tests {
             <w:p><m:oMathPara><m:oMath><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath></m:oMathPara></w:p>
         </w:body></w:document>"#;
         let (nodes, sidecar) =
-            docx_raw_text_with_slots(doc, &Numbering::default(), &HashMap::new()).unwrap();
+            docx_raw_text_with_slots(doc, &Numbering::default(), &HashMap::new(), true).unwrap();
         let items: Vec<_> = nodes
             .into_iter()
             .filter_map(|n| match n {

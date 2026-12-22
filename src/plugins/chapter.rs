@@ -148,15 +148,20 @@ pub fn split_chapters(text: &str) -> Vec<Section> {
 /// 章内小节作行级标注随章返回。
 pub fn split_chapters_with(text: &str, rules: &ChapterRules) -> Vec<Section> {
     let lines: Vec<&str> = text.lines().collect();
+    split_chapters_lines(&lines, rules)
+}
+
+/// 在已切分好的行切片上执行章节切分（避免调用方重复 `lines().collect()`）。
+pub(crate) fn split_chapters_lines(lines: &[&str], rules: &ChapterRules) -> Vec<Section> {
     if lines.is_empty() {
         return Vec::new();
     }
-    let boundaries = confirmed_boundaries(&lines, rules);
+    let boundaries = confirmed_boundaries(lines, rules);
     if boundaries.is_empty() {
         return vec![Section {
             heading: None,
             body: 0..lines.len(),
-            subheadings: confirmed_subheadings(&lines, 0, rules),
+            subheadings: confirmed_subheadings(lines, 0, rules),
         }];
     }
     let mut out: Vec<Section> = Vec::with_capacity(boundaries.len() + 1);
@@ -184,7 +189,7 @@ pub fn split_chapters_with(text: &str, rules: &ChapterRules) -> Vec<Section> {
         return vec![Section {
             heading: None,
             body: 0..lines.len(),
-            subheadings: confirmed_subheadings(&lines, 0, rules),
+            subheadings: confirmed_subheadings(lines, 0, rules),
         }];
     }
     out
@@ -193,7 +198,7 @@ pub fn split_chapters_with(text: &str, rules: &ChapterRules) -> Vec<Section> {
 /// 标题行预处理：去首尾空白与 BOM；空行或超长（> [`MAX_TITLE_CHARS`]）→ None。
 fn normalize_title_line(raw: &str) -> Option<&str> {
     let s = raw.trim().trim_matches('\u{FEFF}').trim();
-    if s.is_empty() || s.chars().count() > MAX_TITLE_CHARS {
+    if s.is_empty() || s.len() > MAX_TITLE_CHARS * 4 || s.chars().nth(MAX_TITLE_CHARS).is_some() {
         None
     } else {
         Some(s)
@@ -214,83 +219,95 @@ fn match_custom_rule(s: &str, rule: &CustomRule) -> bool {
 /// 规则来源按序：内置规则（`replace_builtin` 时全部跳过）→ 自定义 level 1
 /// 规则（按**强类型**处理：自身即可靠、直接确认，走 [`HeadingKind::Explicit`]
 /// 强类型通道，无需相邻同类互证）。
-fn classify_line(raw: &str, rules: &ChapterRules) -> Option<(String, HeadingKind)> {
+fn classify_line<'a>(raw: &'a str, rules: &ChapterRules) -> Option<(&'a str, HeadingKind)> {
     let s = normalize_title_line(raw)?;
     if !rules.replace_builtin {
         // 中文特殊词（序言类）：整行即标题
         const SPECIALS: [&str; 11] = [
             "序章", "序言", "序幕", "楔子", "引子", "番外", "后记", "尾声", "终章", "附录", "前言",
         ];
-        let head: String = s.chars().take(2).collect();
-        if SPECIALS.iter().any(|w| s.starts_with(w)) || SPECIALS.iter().any(|w| head == *w) {
-            return Some((s.to_string(), HeadingKind::Explicit));
+        if SPECIALS.iter().any(|w| s.starts_with(w)) {
+            return Some((s, HeadingKind::Explicit));
         }
         // 第X章/回/节/卷/幕/篇/部：`第` + 1..=12 个数字字符 + 结构字
         if let Some(rest) = s.strip_prefix('第') {
-            let nums: String = rest
-                .chars()
-                .take_while(|c| {
-                    c.is_ascii_digit() || "零一二三四五六七八九十百千万亿两〇".contains(*c)
-                })
-                .collect();
-            let after = &rest[nums.len()..];
-            let struct_char = after.chars().next();
-            let is_part = matches!(struct_char, Some('部'));
-            if !nums.is_empty()
-                && matches!(struct_char, Some('章' | '回' | '节' | '卷' | '幕' | '篇' | '部'))
-            {
-                return Some((
-                    s.to_string(),
-                    if is_part { HeadingKind::Part } else { HeadingKind::Explicit },
-                ));
+            let mut num_end = 0usize;
+            for (idx, c) in rest.char_indices() {
+                if c.is_ascii_digit() || "零一二三四五六七八九十百千万亿两〇".contains(c) {
+                    num_end = idx + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if num_end > 0 {
+                let struct_char = rest[num_end..].chars().next();
+                let is_part = matches!(struct_char, Some('部'));
+                if matches!(struct_char, Some('章' | '回' | '节' | '卷' | '幕' | '篇' | '部')) {
+                    return Some((
+                        s,
+                        if is_part { HeadingKind::Part } else { HeadingKind::Explicit },
+                    ));
+                }
             }
         }
         // Chapter N / CHAPTER N / chapter n
-        let lower = s.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("chapter ") {
-            if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                return Some((s.to_string(), HeadingKind::Explicit));
-            }
+        if s.len() > 8
+            && s.as_bytes()[..8].eq_ignore_ascii_case(b"chapter ")
+            && s.as_bytes()[8].is_ascii_digit()
+        {
+            return Some((s, HeadingKind::Explicit));
         }
         // 罗马 IV. / IV、
         if let Some(rest) = s.strip_suffix(['.', '、', ' ', '．']) {
             if !rest.is_empty()
                 && rest.len() <= 8
-                && rest.chars().all(|c| "IVXLCDM".contains(c))
+                && rest.bytes().all(|b| matches!(b, b'I' | b'V' | b'X' | b'L' | b'C' | b'D' | b'M'))
             {
-                return Some((s.to_string(), HeadingKind::Roman));
+                return Some((s, HeadingKind::Roman));
             }
         }
         // 阿拉伯 1. / 1、/ 1．（章级弱候选）。分隔符后仍是数字（"1.1"）说明是
         // 点分层级 ≥2 的小节编号，归小节体系（classify_subsection），不在此列。
-        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() && digits.len() <= 3 {
-            let sep = s.chars().nth(digits.len());
-            if matches!(sep, Some('.') | Some('、') | Some('．')) {
-                let after_sep = s.chars().nth(digits.len() + 1);
-                if !after_sep.is_some_and(|c| c.is_ascii_digit()) {
-                    return Some((s.to_string(), HeadingKind::Numbered));
-                }
+        let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=3).contains(&digits_len) {
+            let mut chars = s[digits_len..].chars();
+            if matches!(chars.next(), Some('.') | Some('、') | Some('．'))
+                && !chars.next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return Some((s, HeadingKind::Numbered));
             }
         }
     }
     // 自定义章级规则（level 1）
     for rule in &rules.extra {
         if rule.level == 1 && match_custom_rule(s, rule) {
-            return Some((s.to_string(), HeadingKind::Explicit));
+            return Some((s, HeadingKind::Explicit));
         }
     }
     None
 }
 
-/// 小节候选分类（弱类型）：返回 (规范化标题, 层级, 类型)。
+/// 扫描行首 1..=3 个中文数字字符，返回 `(字节长度, 字符数)`。
+fn chinese_numeral_prefix(s: &str) -> (usize, usize) {
+    let mut byte_len = 0usize;
+    let mut count = 0usize;
+    for (idx, c) in s.char_indices() {
+        if CHINESE_NUMERALS.contains(c) {
+            byte_len = idx + c.len_utf8();
+            count += 1;
+            if count > 3 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (byte_len, count)
+}
+
+/// 小节候选分类（弱类型）：返回 (层级, 类型)。
 /// 只认"编号 + 非空标题文本"的行——裸编号（"1.1" / "（一）"）不作小节。
-///
-/// 规则来源按序同 [`classify_line`]：内置小节体系（`replace_builtin` 时全跳）
-/// → 自定义 level 2/3 规则（进小节体系，弱类型确认规则同内置小节：
-/// [`SubKind::Custom`] 自定义候选之间同类互证）。level 1 归章边界、2/3 之外
-/// 的层级未定义、不参与（防手滑配出 level 7 之类）。
-fn classify_subsection(raw: &str, rules: &ChapterRules) -> Option<(String, u8, SubKind)> {
+fn classify_subsection(raw: &str, rules: &ChapterRules) -> Option<(u8, SubKind)> {
     let s = normalize_title_line(raw)?;
     if !rules.replace_builtin {
         // 1) 阿拉伯点分层级 `1.1` / `1.1.1`：每层 1-3 位数字、最多 3 层，
@@ -298,30 +315,27 @@ fn classify_subsection(raw: &str, rules: &ChapterRules) -> Option<(String, u8, S
         if let Some((level, rest)) = dotted_depth(s) {
             let title = rest.trim_start_matches([' ', '\u{3000}']).trim();
             if !title.is_empty() {
-                return Some((s.to_string(), level, SubKind::Dotted));
+                return Some((level, SubKind::Dotted));
             }
             return None;
         }
         // 2) 中文数字（1-3 位）+ 顿号 `一、标题` → level 2
-        let numeral: String = s.chars().take_while(|c| CHINESE_NUMERALS.contains(*c)).collect();
-        let n = numeral.chars().count();
+        let (byte_len, n) = chinese_numeral_prefix(s);
         if (1..=3).contains(&n) {
-            if let Some(title) = s[numeral.len()..].strip_prefix('、') {
+            if let Some(title) = s[byte_len..].strip_prefix('、') {
                 if !title.trim().is_empty() {
-                    return Some((s.to_string(), 2, SubKind::Dun));
+                    return Some((2, SubKind::Dun));
                 }
             }
         }
         // 3) 括号中文数字 `（一）标题` → level 3（全角为主，兼容半角括号）
         for (open, close) in [('（', '）'), ('(', ')')] {
             if let Some(rest) = s.strip_prefix(open) {
-                let inner: String =
-                    rest.chars().take_while(|c| CHINESE_NUMERALS.contains(*c)).collect();
-                let m = inner.chars().count();
+                let (inner_len, m) = chinese_numeral_prefix(rest);
                 if (1..=3).contains(&m) {
-                    if let Some(title) = rest[inner.len()..].strip_prefix(close) {
+                    if let Some(title) = rest[inner_len..].strip_prefix(close) {
                         if !title.trim().is_empty() {
-                            return Some((s.to_string(), 3, SubKind::Paren));
+                            return Some((3, SubKind::Paren));
                         }
                     }
                 }
@@ -331,7 +345,7 @@ fn classify_subsection(raw: &str, rules: &ChapterRules) -> Option<(String, u8, S
     // 自定义小节规则（level 2/3）
     for rule in &rules.extra {
         if matches!(rule.level, 2..=3) && match_custom_rule(s, rule) {
-            return Some((s.to_string(), rule.level, SubKind::Custom));
+            return Some((rule.level, SubKind::Custom));
         }
     }
     None
@@ -375,7 +389,7 @@ fn dotted_depth(s: &str) -> Option<(u8, &str)> {
 
 /// 全部候选 → 确认边界（应用强弱与位置规则）。`rules` 传给候选分类。
 fn confirmed_boundaries(lines: &[&str], rules: &ChapterRules) -> Vec<ChapterBoundary> {
-    let candidates: Vec<(usize, String, HeadingKind)> = lines
+    let candidates: Vec<(usize, &str, HeadingKind)> = lines
         .iter()
         .enumerate()
         .filter_map(|(i, l)| classify_line(l, rules).map(|(t, k)| (i, t, k)))
@@ -393,7 +407,7 @@ fn confirmed_boundaries(lines: &[&str], rules: &ChapterRules) -> Vec<ChapterBoun
         (HeadingKind::Explicit, HeadingKind::Explicit) => true,
         _ => false,
     };
-    let mut confirmed: Vec<(usize, String, HeadingKind)> = Vec::new();
+    let mut confirmed: Vec<(usize, &str, HeadingKind)> = Vec::new();
     for (idx, (i, t, k)) in candidates.iter().enumerate() {
         let strong = matches!(k, HeadingKind::Explicit | HeadingKind::Part);
         let prev_ok = idx > 0
@@ -406,7 +420,7 @@ fn confirmed_boundaries(lines: &[&str], rules: &ChapterRules) -> Vec<ChapterBoun
             .map(|(_, _, nk)| compatible(*k, *nk))
             .unwrap_or(false);
         if strong || prev_ok || next_ok {
-            confirmed.push((*i, t.clone(), *k));
+            confirmed.push((*i, *t, *k));
         }
     }
     // 确认数 <2 且无强类型：单凭弱类型不足以断言文档有章结构
@@ -423,7 +437,7 @@ fn confirmed_boundaries(lines: &[&str], rules: &ChapterRules) -> Vec<ChapterBoun
     }
     confirmed
         .into_iter()
-        .map(|(i, t, _)| ChapterBoundary { title: t, line_index: i })
+        .map(|(i, t, _)| ChapterBoundary { title: t.to_string(), line_index: i })
         .collect()
 }
 
@@ -436,7 +450,7 @@ fn confirmed_subheadings(lines: &[&str], base: usize, rules: &ChapterRules) -> V
     let candidates: Vec<(usize, u8, SubKind)> = lines
         .iter()
         .enumerate()
-        .filter_map(|(i, l)| classify_subsection(l, rules).map(|(_, lv, k)| (i, lv, k)))
+        .filter_map(|(i, l)| classify_subsection(l, rules).map(|(lv, k)| (i, lv, k)))
         .collect();
     if candidates.is_empty() {
         return Vec::new();
@@ -562,7 +576,7 @@ mod tests {
         for line in ["第十二章 高潮", "第3回 转折", "第一百零五节"] {
             assert_eq!(
                 classify_line(line, &ChapterRules::default()).map(|(t, _)| t),
-                Some(line.to_string()),
+                Some(line),
                 "{line}"
             );
         }
@@ -578,9 +592,9 @@ mod tests {
     #[test]
     fn subsection_numeric_dotted() {
         let builtin = ChapterRules::default();
-        assert_eq!(classify_subsection("1.1 概述", &builtin).map(|(_, lv, _)| lv), Some(2));
-        assert_eq!(classify_subsection("1.2 安装", &builtin).map(|(_, lv, _)| lv), Some(2));
-        assert_eq!(classify_subsection("1.1.1 背景", &builtin).map(|(_, lv, _)| lv), Some(3));
+        assert_eq!(classify_subsection("1.1 概述", &builtin).map(|(lv, _)| lv), Some(2));
+        assert_eq!(classify_subsection("1.2 安装", &builtin).map(|(lv, _)| lv), Some(2));
+        assert_eq!(classify_subsection("1.1.1 背景", &builtin).map(|(lv, _)| lv), Some(3));
         // 4 层超限；单层点号是章级 Numbered，不作小节
         assert!(classify_subsection("1.1.1.1 太深", &builtin).is_none());
         assert!(classify_subsection("1. 单层点号", &builtin).is_none());
@@ -608,8 +622,8 @@ mod tests {
     #[test]
     fn chinese_ordinal_dun() {
         let builtin = ChapterRules::default();
-        assert_eq!(classify_subsection("一、绪论", &builtin).map(|(_, lv, _)| lv), Some(2));
-        assert_eq!(classify_subsection("二十三、附则", &builtin).map(|(_, lv, _)| lv), Some(2));
+        assert_eq!(classify_subsection("一、绪论", &builtin).map(|(lv, _)| lv), Some(2));
+        assert_eq!(classify_subsection("二十三、附则", &builtin).map(|(lv, _)| lv), Some(2));
         // 首字不在数字集 / 数字后无顿号：不是小节
         assert!(classify_subsection("天人、合一", &builtin).is_none());
         assert!(classify_subsection("十一和弦", &builtin).is_none());
@@ -625,8 +639,8 @@ mod tests {
     #[test]
     fn parenthesized_chinese() {
         let builtin = ChapterRules::default();
-        assert_eq!(classify_subsection("（一）研究背景", &builtin).map(|(_, lv, _)| lv), Some(3));
-        assert_eq!(classify_subsection("（十二）研究方法", &builtin).map(|(_, lv, _)| lv), Some(3));
+        assert_eq!(classify_subsection("（一）研究背景", &builtin).map(|(lv, _)| lv), Some(3));
+        assert_eq!(classify_subsection("（十二）研究方法", &builtin).map(|(lv, _)| lv), Some(3));
         // 裸括号编号（编号后无标题文本）不作小节
         assert!(classify_subsection("（一）", &builtin).is_none());
     }

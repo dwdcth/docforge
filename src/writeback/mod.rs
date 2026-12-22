@@ -454,10 +454,11 @@ mod zip_util {
         let out_file = std::fs::File::create(&tmp).map_err(|e| {
             DocError::corrupt(format!("cannot create {}: {e}", tmp.display()))
         })?;
-        let mut zw = zip::ZipWriter::new(out_file);
+        let mut zw = zip::ZipWriter::new(std::io::BufWriter::with_capacity(64 * 1024, out_file));
         // 写入段收进闭包：任一条目写失败直接返回 Err，外层统一删临时件
         //（闭包内 by_index 可变借用 zip，需 FnMut 可变绑定）
-        let mut write = |zw: &mut zip::ZipWriter<std::fs::File>| -> Result<()> {
+        let mut write =
+            |zw: &mut zip::ZipWriter<std::io::BufWriter<std::fs::File>>| -> Result<()> {
             let mut wrote_mimetype = false;
             // mimetype 必须是首条目且 Stored（EPUB OCF 约定）
             if let Some(data) = &mimetype_data {
@@ -501,7 +502,13 @@ mod zip_util {
         };
         match write(&mut zw) {
             Ok(()) => match zw.finish() {
-                Ok(_) => super::commit_temp(&tmp, out_path),
+                Ok(mut bw) => match bw.flush() {
+                    Ok(()) => super::commit_temp(&tmp, out_path),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err(DocError::corrupt(format!("ZIP 收尾失败: {e}")))
+                    }
+                },
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
                     Err(DocError::corrupt(format!("ZIP 收尾失败: {e}")))

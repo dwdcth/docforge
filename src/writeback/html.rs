@@ -59,7 +59,7 @@ use crate::emit::BiStrategy;
 use crate::error::{DocError, Result};
 use crate::model::BlockKind;
 use crate::plugin::{FormatPlugin, ParseCapability};
-use crate::plugins::html::{decode_entities, find_tag_end, heading_level, strip_comments, tag_name, SKIP_TAGS};
+use crate::plugins::html::{decode_entities, find_tag_end, heading_level, strip_comments, SKIP_TAGS};
 use crate::plugins::html::HtmlPlugin;
 use crate::plugins::text::WholeTextParseCapability;
 
@@ -364,17 +364,17 @@ fn scan_impl(xhtml: &str) -> (Vec<HtmlSlot>, Option<usize>) {
     let bytes = xhtml.as_bytes();
     let mut i = 0usize;
     let mut text_start = 0usize;
+    let mut tag_buf = [0u8; 32];
 
     while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel_lt;
         if text_start < i {
             // 文本节点（与 Collector.on_text 同口径：解实体、表格内进单元格）
             let data = &xhtml[text_start..i];
-            let decoded = decode_entities(data);
-            if skip_depth == 0 && !decoded.is_empty() {
+            if skip_depth == 0 && !data.is_empty() {
                 if content_start.is_none() {
                     content_start = Some(text_start);
                 }
@@ -386,9 +386,9 @@ fn scan_impl(xhtml: &str) -> (Vec<HtmlSlot>, Option<usize>) {
                     cur_spans.push((text_start, i));
                 }
                 if row.is_some() {
-                    cell.push_str(&decoded);
+                    crate::plugins::html::decode_entities_into(data, &mut cell);
                 } else {
-                    buf.push_str(&decoded);
+                    crate::plugins::html::decode_entities_into(data, &mut buf);
                 }
             }
         }
@@ -407,8 +407,8 @@ fn scan_impl(xhtml: &str) -> (Vec<HtmlSlot>, Option<usize>) {
                 let tag_end = i + rel + 1;
                 let trimmed = raw_tag.trim();
                 if let Some(close) = trimmed.strip_prefix('/') {
-                    let name = tag_name(close);
-                    if SKIP_TAGS.contains(&name.as_str()) {
+                    let name = crate::plugins::html::tag_name_cow(close, &mut tag_buf);
+                    if SKIP_TAGS.contains(&name.as_ref()) {
                         skip_depth = skip_depth.saturating_sub(1);
                     } else if skip_depth == 0 {
                         // 闭标签推进内容终点（元素级 span 的收口）
@@ -418,7 +418,7 @@ fn scan_impl(xhtml: &str) -> (Vec<HtmlSlot>, Option<usize>) {
                             flush!(BlockKind::Heading, lvl, (tag_start, tag_end));
                             heading = None;
                         } else {
-                            match name.as_str() {
+                            match name.as_ref() {
                                 "ol" | "ul" => {
                                     list_stack.pop();
                                 }
@@ -482,7 +482,7 @@ fn scan_impl(xhtml: &str) -> (Vec<HtmlSlot>, Option<usize>) {
                     && !trimmed.starts_with('!')
                     && !trimmed.starts_with('?')
                 {
-                    let name = tag_name(trimmed);
+                    let name = crate::plugins::html::tag_name_cow(trimmed, &mut tag_buf);
                     if name == "img" {
                         // void 元素（修补②同款）：先封口挂起文本，再产 Image 块
                         flush!(BlockKind::Paragraph, None, (tag_start, tag_start));
@@ -494,14 +494,14 @@ fn scan_impl(xhtml: &str) -> (Vec<HtmlSlot>, Option<usize>) {
                             text_spans: Vec::new(),
                             cells: Vec::new(),
                         });
-                    } else if SKIP_TAGS.contains(&name.as_str()) {
+                    } else if SKIP_TAGS.contains(&name.as_ref()) {
                         skip_depth += 1;
                     } else if skip_depth == 0 {
                         if let Some(level) = heading_level(&name) {
                             flush!(BlockKind::Paragraph, None, (tag_start, tag_start));
                             heading = Some(level);
                         } else {
-                            match name.as_str() {
+                            match name.as_ref() {
                                 "ol" => list_stack.push(true),
                                 "ul" => list_stack.push(false),
                                 "p" | "div" | "br" | "li" | "blockquote" => {

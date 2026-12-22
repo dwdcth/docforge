@@ -450,7 +450,7 @@ fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>> {
 
 fn read_entry(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Option<String>> {
     match read_entry_bytes(zip, name)? {
-        Some(bytes) => Ok(Some(decode_entry(&bytes))),
+        Some(bytes) => Ok(Some(decode_entry(bytes).0)),
         None => Ok(None),
     }
 }
@@ -470,15 +470,12 @@ fn read_entry_bytes(
     }
 }
 
-/// 条目解码：UTF-8（绝大多数）→ XML 声明嗅探的非 UTF-8（docforge 五件套，
-/// feature `encoding` 下用 encoding_rs；未开则嗅探仅供参考）→
-/// [`crate::encoding::decode`] 兜底——嗅探未命中时走统一解码链（BOM/UTF-16
-/// / chardetng 概率探测 + GB18030/Big5 固定回退），EPUB 内非 UTF-8 且
-/// 无声明的条目同样受益；全链未命中才 lossy。
-fn decode_entry(bytes: &[u8]) -> String {
-    if std::str::from_utf8(bytes).is_ok() {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
+/// 条目解码：返回 `(文本, 是否合法 UTF-8)`。合法 UTF-8 零拷贝单次校验直出。
+fn decode_entry(bytes: Vec<u8>) -> (String, bool) {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(s) => return (s, true),
+        Err(e) => e.into_bytes(),
+    };
     // XML 声明嗅探（先验：XML 自带的 encoding 声明比概率探测可信）：前 1KB
     // 内找 encoding="..."
     let head = &bytes[..bytes.len().min(1024)];
@@ -501,9 +498,9 @@ fn decode_entry(bytes: &[u8]) -> String {
                     if cs == encoding_rs::UTF_8 {
                         break; // 声明 UTF-8 但字节非法：交给统一解码链兜底
                     }
-                    let (s, _, had_err) = cs.decode(bytes);
+                    let (s, _, had_err) = cs.decode(&bytes);
                     if !had_err {
-                        return s.into_owned();
+                        return (s.into_owned(), false);
                     }
                 }
             }
@@ -513,7 +510,7 @@ fn decode_entry(bytes: &[u8]) -> String {
     // 声明未命中 / 声明编码解码失败：统一解码链兜底（获得 chardetng +
     // GB18030/Big5 能力；EPUB 条目不会有 BOM 开头的合法 UTF-8——strict 已在
     // 入口命中，非 UTF-8 件由探测/固定链认领，最后才 lossy）
-    crate::encoding::decode(bytes.to_vec())
+    (crate::encoding::decode(bytes), false)
 }
 
 fn year_of(date: &str) -> String {
@@ -607,14 +604,21 @@ pub struct EpubRawBackend {
     pub ocr_images: bool,
 }
 
-impl ParseCapability for EpubRawBackend {
-    fn id(&self) -> &str {
-        "epub.read"
-    }
-    fn formats(&self) -> &[&str] {
-        &["epub"]
-    }
-    fn parse(&self, path: &Path) -> Result<RawDoc> {
+/// 回写侧共用的 spine 部件元信息（与 `RawDoc.pages` 一一对应，免二次解包读取）。
+#[cfg(feature = "epub")]
+pub(crate) struct EpubSpineInfo {
+    pub(crate) id: String,
+    pub(crate) href: String,
+    pub(crate) name: String,
+    pub(crate) is_utf8: bool,
+}
+
+impl EpubRawBackend {
+    /// 单遍解析 EPUB 并同时返回 spine 部件元信息与 UTF-8 判定结果（供回写侧复用，免二次读包）。
+    pub(crate) fn parse_with_spine_info(
+        &self,
+        path: &Path,
+    ) -> Result<(RawDoc, Vec<EpubSpineInfo>)> {
         let mut zip = open_zip(path)?;
 
         let container = read_entry(&mut zip, "META-INF/container.xml")?
@@ -690,6 +694,7 @@ impl ParseCapability for EpubRawBackend {
             });
 
         let mut pages = Vec::new();
+        let mut spine_info = Vec::new();
         for sr in &opf.spine {
             if !sr.linear {
                 continue; // docforge 五件套：linear="no" 不进阅读流
@@ -701,14 +706,21 @@ impl ParseCapability for EpubRawBackend {
             if full.ends_with(".ncx") {
                 continue;
             }
-            let Some(xhtml) = read_entry(&mut zip, &full)? else {
+            let Some(bytes) = read_entry_bytes(&mut zip, &full)? else {
                 continue;
             };
+            let (xhtml, is_utf8) = decode_entry(bytes);
             let title = titles
                 .get(&item.href)
                 .or_else(|| titles.get(&full))
                 .cloned()
                 .unwrap_or_default();
+            spine_info.push(EpubSpineInfo {
+                id: sr.idref.clone(),
+                href: item.href.clone(),
+                name: full,
+                is_utf8,
+            });
             pages.push(RawPage {
                 name: if title.is_empty() { None } else { Some(title) },
                 items: vec![RawTextItem {
@@ -767,11 +779,26 @@ impl ParseCapability for EpubRawBackend {
             meta.insert("epub.cover_href".to_string(), c.clone());
         }
 
-        Ok(RawDoc {
-            pages,
-            meta,
-            needs_ocr: false,
-        })
+        Ok((
+            RawDoc {
+                pages,
+                meta,
+                needs_ocr: false,
+            },
+            spine_info,
+        ))
+    }
+}
+
+impl ParseCapability for EpubRawBackend {
+    fn id(&self) -> &str {
+        "epub.read"
+    }
+    fn formats(&self) -> &[&str] {
+        &["epub"]
+    }
+    fn parse(&self, path: &Path) -> Result<RawDoc> {
+        self.parse_with_spine_info(path).map(|(raw, _)| raw)
     }
 }
 

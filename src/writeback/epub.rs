@@ -68,7 +68,7 @@ use crate::backends::epub::{EpubPlugin, EpubRawBackend};
 use crate::emit::BiStrategy;
 use crate::error::{DocError, Result};
 use crate::model::{Block, BlockKind};
-use crate::plugin::{FormatPlugin, ParseCapability, RawDoc};
+use crate::plugin::FormatPlugin;
 
 use super::html::{scan_html_blocks, HtmlSlot, TR_CLASS};
 use super::{
@@ -105,7 +105,7 @@ pub fn writeback_epub(
         if plan.edits[i].is_empty() {
             continue;
         }
-        if std::str::from_utf8(&part.bytes).is_err() {
+        if !part.is_utf8 {
             report.skip(part.name.clone(), "部件非 UTF-8（防编码声明失配），未改写");
             continue;
         }
@@ -167,7 +167,7 @@ pub fn writeback_epub_alternating(
         if edits.is_empty() {
             continue; // 无命中单元（无实际编辑）→ 不插译文部件（防「相同页翻两遍」）
         }
-        if std::str::from_utf8(&part.bytes).is_err() {
+        if !part.is_utf8 {
             // 非 UTF-8 部件不改写（与 writeback_epub 同款守卫）：不插译文页
             report.skip(
                 part.name.clone(),
@@ -240,8 +240,9 @@ fn plan_epub_edits(
     pairs: &[crate::emit::TranslationPair],
     strategy: BiStrategy,
 ) -> Result<EpubPlan> {
-    // A. 权威解析（提取侧同管线、同默认选项）拿 id / 文本
-    let raw = EpubRawBackend::default().parse(in_path)?;
+    // A. 权威解析（单遍读取：顺带返回 spine 部件元信息与 UTF-8 判定，
+    //    免二次解包读取全部 XHTML 部件）
+    let (mut raw, spine_info) = EpubRawBackend::default().parse_with_spine_info(in_path)?;
     let doc = EpubPlugin.assemble(&raw);
     // 单元流全量（含表格格单元 kind = Table）：块级候选按块序消费、表格格
     // 在表格位逐格消费（见主循环的 Table 分支），两段消费拼满同一单元流。
@@ -250,13 +251,30 @@ fn plan_epub_edits(
     let mut report = WritebackReport::default();
     let mut appendix_entries = 0usize;
 
-    // B. spine 部件通道（与 EpubRawBackend::parse 的 spine 循环同款跳过规则）
-    let parts = spine_parts(in_path)?;
-    if parts.len() != raw.pages.len() {
+    // B. 直接从单遍解析产物搬移 XHTML 零拷贝构建 spine 部件通道
+    if spine_info.len() != raw.pages.len() {
         return Err(DocError::corrupt(
             "epub spine 对齐失败：部件通道与解析器页数不一致",
         ));
     }
+    let parts: Vec<SpinePart> = spine_info
+        .into_iter()
+        .zip(raw.pages.iter_mut())
+        .map(|(info, rp)| {
+            let xhtml = rp
+                .items
+                .first_mut()
+                .map(|it| std::mem::take(&mut it.text))
+                .unwrap_or_default();
+            SpinePart {
+                name: info.name,
+                is_utf8: info.is_utf8,
+                xhtml,
+                id: info.id,
+                href: info.href,
+            }
+        })
+        .collect();
     let mut part_units = vec![0usize; parts.len()];
 
     // C. 逐 spine 文档重块化（parse_blocks 同口径扫描，带 span）
@@ -269,7 +287,7 @@ fn plan_epub_edits(
     }
 
     // D. Document 页 → raw 块 provenance（assemble 同口径）
-    let prov = page_provenance(&raw, &slots)?;
+    let prov = page_provenance(&raw.pages, &slots)?;
     if prov.len() != doc.pages.len() {
         return Err(DocError::corrupt(
             "epub 对齐失败：provenance 页数与 Document 不一致",
@@ -538,12 +556,15 @@ struct PageProv {
 
 /// 复刻 `EpubPlugin::assemble_impl` 的分页判定：纯图/空白页不成章；
 /// `sections`（层级自适应切节）多节 → 每节一页；单节 → 坍缩页。
-fn page_provenance(raw: &RawDoc, slots: &[Vec<HtmlSlot>]) -> Result<Vec<PageProv>> {
+fn page_provenance(
+    raw_pages: &[crate::plugin::RawPage],
+    slots: &[Vec<HtmlSlot>],
+) -> Result<Vec<PageProv>> {
     let mut out = Vec::new();
-    for (doc_i, rp) in raw.pages.iter().enumerate() {
-        let Some(_xhtml) = rp.items.first().map(|i| i.text.as_str()) else {
+    for (doc_i, rp) in raw_pages.iter().enumerate() {
+        if rp.items.is_empty() {
             continue;
-        };
+        }
         let raw_slots = &slots[doc_i];
         if raw_slots.iter().all(|s| s.text.is_empty()) {
             continue; // 纯图/空白页不成章（与 assemble 同口径）
@@ -587,8 +608,8 @@ fn page_provenance(raw: &RawDoc, slots: &[Vec<HtmlSlot>]) -> Result<Vec<PageProv
 struct SpinePart {
     /// 包内路径（ZIP 条目名）。
     name: String,
-    /// 原始字节（UTF-8 判定用）。
-    bytes: Vec<u8>,
+    /// 原始字节是否为合法 UTF-8（非 UTF-8 部件不改写，防编码声明失配）。
+    is_utf8: bool,
     /// 与提取侧 `decode_entry` 同口径解码出的 XHTML。
     xhtml: String,
     /// manifest id（= spine idref；alternating 的译文 id 派生基）。
@@ -674,43 +695,6 @@ fn opf_channel(path: &Path) -> Result<(String, String)> {
         return Err(DocError::corrupt(format!("EPUB OPF 非 UTF-8: {opf_path}")));
     }
     Ok((opf_path, decode_entry(&bytes)))
-}
-
-/// spine 阅读序的部件列表：linear="no" / manifest 缺项 / .ncx / 缺条目一律跳过
-/// （与 `EpubRawBackend::parse` 同款规则，保证与 raw.pages 一一同位）。
-fn spine_parts(path: &Path) -> Result<Vec<SpinePart>> {
-    let mut zip = open_zip(path)?;
-    let opf_path = root_opf_path(&mut zip)?;
-    let opf_xml = read_entry_bytes(&mut zip, &opf_path)?
-        .map(|b| decode_entry(&b))
-        .ok_or_else(|| DocError::corrupt(format!("EPUB 缺 OPF: {opf_path}")))?;
-    let (items, spine) = parse_opf_spine(&opf_xml)?;
-    let opf_dir = opf_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-
-    let mut parts = Vec::new();
-    for (idref, linear) in spine {
-        if !linear {
-            continue;
-        }
-        let Some(href) = items.iter().find(|(id, _)| *id == idref).map(|(_, h)| h) else {
-            continue;
-        };
-        let full = crate::backends::epub::resolve(opf_dir, href);
-        if full.ends_with(".ncx") {
-            continue;
-        }
-        let Some(bytes) = read_entry_bytes(&mut zip, &full)? else {
-            continue;
-        };
-        parts.push(SpinePart {
-            name: full,
-            bytes: bytes.clone(),
-            xhtml: decode_entry(&bytes),
-            id: idref,
-            href: href.clone(),
-        });
-    }
-    Ok(parts)
 }
 
 /// 元素某属性的原始值（未反转义——回写侧把这些值原样拼回 XML，已转义
@@ -840,6 +824,7 @@ fn opf_insert_points(opf_xml: &str, parts: &[SpinePart]) -> Result<OpfInsertPoin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::ParseCapability as _;
     use std::io::{Read as _, Write as _};
     use std::path::PathBuf;
 

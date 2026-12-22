@@ -288,8 +288,12 @@ struct PageProducer<'a> {
     /// 文字层页集合（懒提取的范围参数）。
     text_pages: HashSet<u32>,
     /// 懒提取缓存：首个文字层页到达才一次性全量提取并缓存（取消发生在
-    /// 提取前则整段提取算力不发生）。
-    text_cache: Option<(Vec<Vec<RawTextItem>>, Vec<pdf_inspector::TextItem>)>,
+    /// 提取前则整段提取算力不发生）。第二项为按页分箱的 Image 占位（1 基页号
+    /// 对应下标 `p - 1`），供 `intra_page` O(1) 查找。
+    text_cache: Option<(Vec<Vec<RawTextItem>>, Vec<Vec<pdf_inspector::TextItem>>)>,
+    /// 懒初始化的 `hayro` PDF 对象（整份 PDF 只读盘解析一次，供多个扫描区间及
+    /// `intra_page` 页内分治复用）。
+    hayro_pdf: Option<hayro::hayro_syntax::Pdf>,
     /// 区间渲染在途产物（扫描区间首页到达时整段渲染，区间内逐页消费）。
     pending: Option<PendingInterval>,
     /// 批量识别在途结果：连续 OCR 页段按 `PdfOptions.ocr_batch` 分批识别后
@@ -362,6 +366,7 @@ impl<'a> PageProducer<'a> {
             scan_detected,
             text_pages,
             text_cache: None,
+            hayro_pdf: None,
             pending: None,
             batch_results: VecDeque::new(),
             canceled: false,
@@ -436,7 +441,14 @@ impl<'a> PageProducer<'a> {
                 while last < self.page_count && self.raster_pages.contains(&(last + 1)) {
                     last += 1;
                 }
-                let images = render_pages(path, p, last, opts.dpi)?;
+                let pdf = match self.hayro_pdf.as_ref() {
+                    Some(pdf) => pdf,
+                    None => {
+                        self.hayro_pdf = Some(open_hayro_pdf(path)?);
+                        self.hayro_pdf.as_ref().expect("just initialized")
+                    }
+                };
+                let images = render_pages_from_pdf(pdf, p, last, opts.dpi)?;
                 self.pending = Some(PendingInterval { next_page: p, images: images.into_iter() });
             }
             // 截停点（逐页 OCR / 批间）：OCR 是算力大头，取消后余页不再进
@@ -530,7 +542,7 @@ impl<'a> PageProducer<'a> {
         if self.text_cache.is_none() {
             self.text_cache = Some(extract_text_layer(path, &self.text_pages, self.page_count)?);
         }
-        let (lines_by_page, img_items) = self.text_cache.as_mut().unwrap();
+        let (lines_by_page, imgs_by_page) = self.text_cache.as_mut().unwrap();
         let idx = p as usize - 1;
         let mut items = std::mem::take(&mut lines_by_page[idx]);
         let mut dims: Option<(f32, f32)> = None;
@@ -539,21 +551,27 @@ impl<'a> PageProducer<'a> {
         // 页（coord_units 统一 Pt）。有引擎才执行；无引擎时判定为真也不失败，
         // 仅记告警。/Rotate≠0 页本轮不判旋转（模块头契约已注明）。
         if opts.intra_page && opts.mode == OcrMode::Auto {
-            let page_imgs: Vec<pdf_inspector::TextItem> =
-                img_items.iter().filter(|it| it.page == p).cloned().collect();
+            let page_imgs: &[pdf_inspector::TextItem] =
+                imgs_by_page.get(idx).map(Vec::as_slice).unwrap_or(&[]);
             match opts.engine.as_ref() {
                 // 无引擎降级：分治判定为真也不报错（任务书 §6）
                 None => {
-                    if needs_intra_page_split(&items, &page_imgs) {
+                    if needs_intra_page_split(&items, page_imgs) {
                         self.warnings.push(format!("页 {p} 检测到未覆盖大图区，未 OCR（无引擎）"));
                     }
                 }
                 Some(engine) => {
-                    let targets = intra_ocr_targets(&items, &page_imgs);
+                    let targets = intra_ocr_targets(&items, page_imgs);
                     if !targets.is_empty() {
-                        // 整页渲染单页（复用页级渲染；失败同页级路由一致，
-                        // 致命；无产物则本页维持纯文字层组装）
-                        let page_img = render_pages(path, p, p, opts.dpi)?.into_iter().next();
+                        // 整页渲染单页（复用已解析的 hayro PDF；失败致命）
+                        let pdf = match self.hayro_pdf.as_ref() {
+                            Some(pdf) => pdf,
+                            None => {
+                                self.hayro_pdf = Some(open_hayro_pdf(path)?);
+                                self.hayro_pdf.as_ref().expect("just initialized")
+                            }
+                        };
+                        let page_img = render_pages_from_pdf(pdf, p, p, opts.dpi)?.into_iter().next();
                         if let Some(page_img) = page_img {
                             // 由渲染图尺寸反推页面 pt 尺寸（pdf-inspector 公开
                             // API 不暴露页框大小；混合页 items 坐标统一 Pt，
@@ -599,10 +617,11 @@ fn extract_text_layer(
     path: &Path,
     text_pages: &HashSet<u32>,
     page_count: u32,
-) -> Result<(Vec<Vec<RawTextItem>>, Vec<pdf_inspector::TextItem>)> {
+) -> Result<(Vec<Vec<RawTextItem>>, Vec<Vec<pdf_inspector::TextItem>>)> {
     let mut lines_by_page: Vec<Vec<RawTextItem>> = vec![Vec::new(); page_count as usize];
+    let mut imgs_by_page: Vec<Vec<pdf_inspector::TextItem>> = vec![Vec::new(); page_count as usize];
     if text_pages.is_empty() {
-        return Ok((lines_by_page, Vec::new()));
+        return Ok((lines_by_page, imgs_by_page));
     }
     let items_by_page = pdf_inspector::extract_text_with_positions_pages(path, Some(text_pages))
         .map_err(|e| DocError {
@@ -610,11 +629,12 @@ fn extract_text_layer(
             message: format!("文字层提取失败（{}）：{e}", path.display()),
             attempts: vec![],
         })?;
-    let mut img_items: Vec<pdf_inspector::TextItem> = Vec::new();
     let mut plain_items: Vec<pdf_inspector::TextItem> = Vec::new();
     for it in items_by_page {
         if matches!(it.item_type, ItemType::Image) {
-            img_items.push(it);
+            if let Some(bucket) = it.page.checked_sub(1).and_then(|i| imgs_by_page.get_mut(i as usize)) {
+                bucket.push(it);
+            }
         } else {
             plain_items.push(it);
         }
@@ -624,7 +644,7 @@ fn extract_text_layer(
             lines_by_page[line.page as usize - 1].push(item);
         }
     }
-    Ok((lines_by_page, img_items))
+    Ok((lines_by_page, imgs_by_page))
 }
 
 /// 页面分类结论：总页数 / 需渲染页 / 探测出的扫描页（Off 模式仅用于告警）。
@@ -826,28 +846,29 @@ fn merge_by_reading_order(mut a: Vec<RawTextItem>, mut b: Vec<RawTextItem>) -> V
     a
 }
 
-/// 纯 Rust `hayro` 渲染闭区间页（1 起始），零 `pdftoppm` / `poppler-utils` 外部依赖。
-///
-/// 白底合成（`bg_color = WHITE`）直接产出 RGBA8，并对单边像素设置 16384 上界防畸形大页 OOM。
-fn render_pages(
-    path: &Path,
+fn open_hayro_pdf(path: &Path) -> Result<hayro::hayro_syntax::Pdf> {
+    let bytes = std::fs::read(path).map_err(io_to_docerror)?;
+    hayro::hayro_syntax::Pdf::new(bytes).map_err(|e| DocError {
+        code: ErrorCode::Corrupt,
+        message: format!("hayro 打开 PDF 失败（{}）：{e:?}", path.display()),
+        attempts: vec![],
+    })
+}
+
+/// 复用已解析的 `hayro::Pdf` 渲染闭区间页（1 起始），单区间内共享 `RenderCache`。
+fn render_pages_from_pdf(
+    pdf: &hayro::hayro_syntax::Pdf,
     first: u32,
     last: u32,
     dpi: u32,
 ) -> Result<Vec<image::RgbaImage>> {
     use hayro::hayro_interpret::InterpreterSettings;
-    use hayro::hayro_syntax::Pdf;
     use hayro::vello_cpu::color::palette::css::WHITE;
+    use hayro::vello_cpu::peniko::ImageAlphaType;
     use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
     const MAX_RENDER_SIDE: f32 = 16384.0;
 
-    let bytes = std::fs::read(path).map_err(io_to_docerror)?;
-    let pdf = Pdf::new(bytes).map_err(|e| DocError {
-        code: ErrorCode::Corrupt,
-        message: format!("hayro 打开 PDF 失败（{}）：{e:?}", path.display()),
-        attempts: vec![],
-    })?;
     let pages = pdf.pages();
     if first == 0 || last < first || (last as usize) > pages.len() {
         return Err(DocError {
@@ -896,7 +917,8 @@ fn render_pages(
                 attempts: vec![],
             });
         }
-        let raw = pixmap.data_as_u8_slice().to_vec();
+        // 白底（opaque WHITE）合成后 alpha=255，AlphaPremultiplied 零拷贝直取缓冲。
+        let raw = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
         let img = image::RgbaImage::from_raw(w, h, raw).ok_or_else(|| DocError {
             code: ErrorCode::Corrupt,
             message: format!("hayro 渲染第 {page_no} 页像素缓冲长度异常（{w}x{h}）"),
@@ -907,17 +929,29 @@ fn render_pages(
     Ok(out)
 }
 
+/// 纯 Rust `hayro` 渲染闭区间页（1 起始），零 `pdftoppm` / `poppler-utils` 外部依赖。
+#[cfg_attr(not(test), allow(dead_code))]
+fn render_pages(
+    path: &Path,
+    first: u32,
+    last: u32,
+    dpi: u32,
+) -> Result<Vec<image::RgbaImage>> {
+    let pdf = open_hayro_pdf(path)?;
+    render_pages_from_pdf(&pdf, first, last, dpi)
+}
+
 fn io_to_docerror(e: std::io::Error) -> DocError {
     DocError { code: ErrorCode::Unknown, message: format!("I/O 错误：{e}"), attempts: vec![] }
 }
 
 /// 渲染页图 → PNG 字节（`keep_raster_pages` 用：与 OCR 消费**同一渲染图**，
-/// 不二次渲染）。`RawImage.px` 记录渲染像素尺寸，供消费者换算/校验。
+/// 不二次渲染）。采用 Fast + Sub 显著降低大图 PNG 编码耗时。
 fn encode_page_png(img: &image::RgbaImage) -> Result<RawImage> {
-    use image::codecs::png::PngEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     use image::{ExtendedColorType, ImageEncoder};
     let mut png = Vec::new();
-    PngEncoder::new(&mut png)
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
         .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
         .map_err(|e| DocError {
             code: ErrorCode::Unknown,

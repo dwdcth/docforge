@@ -50,9 +50,9 @@ use std::path::Path;
 
 use crate::emit::BiStrategy;
 use crate::error::{DocError, Result};
-use crate::plugins::chapter::{split_chapters_with, ChapterRules, Subheading};
+use crate::plugins::chapter::{split_chapters_lines, ChapterRules, Section, Subheading};
 use crate::plugins::text::{TextParseCapability, TextPlugin};
-use crate::plugin::{FormatPlugin, ParseCapability};
+use crate::plugin::FormatPlugin;
 
 use super::{write_spans_atomic, Edit, pair_map};
 
@@ -77,8 +77,11 @@ pub fn writeback_txt(
         .map_err(|e| DocError::corrupt(format!("cannot read {}: {e}", in_path.display())))?;
     let (bom, text) = decode_input(&bytes)?;
 
-    // B. 权威解析（提取侧同管线、同默认规则）拿 id / 文本
-    let raw = TextParseCapability::default().parse(in_path)?;
+    // B. 权威解析（提取侧同管线、同默认规则）拿 id / 文本：复用已解码文本与
+    //    单次切分结果，消除二次整文件读取/解码与二次章节切分。
+    let lines: Vec<&str> = text.lines().collect();
+    let sections = split_chapters_lines(&lines, &ChapterRules::default());
+    let raw = TextParseCapability::default().parse_lines(&lines, &sections);
     let doc = TextPlugin.assemble(&raw);
     let units: Vec<_> = crate::emit::to_translation_units(&doc)
         .into_iter()
@@ -92,7 +95,7 @@ pub fn writeback_txt(
 
     // C. 重扫描原文行，产块 × 行区间（解析侧同口径）
     let spans = line_spans(&text);
-    let slots = scan_slots(&text);
+    let slots = scan_slots_with(&lines, &sections);
     if doc.pages.len() != 1 {
         return Err(DocError::corrupt("txt 对齐失败：Document 页数异常"));
     }
@@ -220,13 +223,12 @@ struct TxtSlot {
     end_line: usize,
 }
 
-/// 块 × 行区间重扫描：[`split_chapters_with`]（默认规则）→ 与
-/// `TextParseCapability::parse` 完全同款的切段循环，仅附带行区间。
+/// 块 × 行区间重扫描（复用已切分行与章节切片，避免 O(N²) `skip` 与重复切分）。
 /// 章标题行 = `body.start - 1`（切分器「跳标题行」的既定不变量）；
 /// 小节行 = `subheadings` 的全文行号；段落 = 缓冲行首尾区间。
-fn scan_slots(text: &str) -> Vec<TxtSlot> {
+fn scan_slots_with(lines: &[&str], sections: &[Section]) -> Vec<TxtSlot> {
     let mut slots = Vec::new();
-    for section in split_chapters_with(text, &ChapterRules::default()) {
+    for section in sections {
         if let Some(h) = &section.heading {
             let hl = section.body.start.saturating_sub(1);
             slots.push(TxtSlot {
@@ -243,12 +245,10 @@ fn scan_slots(text: &str) -> Vec<TxtSlot> {
             .map(|s| (s.line_index, s))
             .collect();
         let mut buf: Vec<(usize, &str)> = Vec::new();
-        for (i, line) in text
-            .lines()
-            .enumerate()
-            .skip(section.body.start)
-            .take(section.body.end.saturating_sub(section.body.start))
-        {
+        let end = section.body.end.min(lines.len());
+        let start = section.body.start.min(end);
+        for (offset, &line) in lines[start..end].iter().enumerate() {
+            let i = start + offset;
             if let Some(sub) = subs.get(&i) {
                 flush(&mut buf, &mut slots);
                 slots.push(TxtSlot {
@@ -273,13 +273,16 @@ fn flush(buf: &mut Vec<(usize, &str)>, slots: &mut Vec<TxtSlot>) {
     if buf.is_empty() {
         return;
     }
-    let joined = buf
-        .iter()
-        .map(|(_, l)| *l)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
+    let joined = if buf.len() == 1 {
+        buf[0].1.trim().to_string()
+    } else {
+        buf.iter()
+            .map(|(_, l)| *l)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string()
+    };
     let start_line = buf[0].0;
     let end_line = buf[buf.len() - 1].0 + 1;
     buf.clear();
@@ -350,6 +353,7 @@ fn rebuild_edits(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::ParseCapability as _;
     use std::path::PathBuf;
 
     use crate::emit::to_translation_units;

@@ -79,7 +79,11 @@ fn flush_paragraph(buf: &mut Vec<&str>, items: &mut Vec<RawTextItem>) {
     if buf.is_empty() {
         return;
     }
-    let para = buf.join("\n").trim().to_string();
+    let para = if buf.len() == 1 {
+        buf[0].trim().to_string()
+    } else {
+        buf.join("\n").trim().to_string()
+    };
     buf.clear();
     if !para.is_empty() {
         items.push(RawTextItem {
@@ -112,17 +116,15 @@ impl Default for TextParseCapability {
     }
 }
 
-impl ParseCapability for TextParseCapability {
-    fn id(&self) -> &str {
-        self.id
-    }
-    fn formats(&self) -> &[&str] {
-        std::slice::from_ref(&self.fmt)
-    }
-    fn parse(&self, path: &Path) -> Result<RawDoc> {
-        let content = read_text(path)?;
+impl TextParseCapability {
+    /// 直接从已切分行与已切分章节构建 `RawDoc`（避免回写侧二次读盘/解码/切分与 O(N²) 跳行）。
+    pub(crate) fn parse_lines(
+        &self,
+        lines: &[&str],
+        sections: &[super::chapter::Section],
+    ) -> RawDoc {
         let mut items: Vec<RawTextItem> = Vec::new();
-        for section in super::chapter::split_chapters_with(&content, &self.rules) {
+        for section in sections {
             if let Some(h) = &section.heading {
                 // 章标题 → Heading（level=1；assemble 映射为 Heading 块）
                 items.push(RawTextItem {
@@ -140,12 +142,10 @@ impl ParseCapability for TextParseCapability {
                 .map(|s| (s.line_index, s))
                 .collect();
             let mut buf: Vec<&str> = Vec::new();
-            for (i, line) in content
-                .lines()
-                .enumerate()
-                .skip(section.body.start)
-                .take(section.body.end.saturating_sub(section.body.start))
-            {
+            let end = section.body.end.min(lines.len());
+            let start = section.body.start.min(end);
+            for (offset, &line) in lines[start..end].iter().enumerate() {
+                let i = start + offset;
                 if let Some(sub) = subs.get(&i) {
                     flush_paragraph(&mut buf, &mut items);
                     items.push(RawTextItem {
@@ -162,14 +162,35 @@ impl ParseCapability for TextParseCapability {
             }
             flush_paragraph(&mut buf, &mut items);
         }
-        Ok(RawDoc {
+        RawDoc {
             pages: vec![RawPage {
                 name: None,
                 items,
                 ..Default::default()
             }],
             ..Default::default()
-        })
+        }
+    }
+
+    /// 直接解析内存文本（无二次读盘/解码）。
+    #[allow(dead_code)]
+    pub(crate) fn parse_str(&self, content: &str) -> RawDoc {
+        let lines: Vec<&str> = content.lines().collect();
+        let sections = super::chapter::split_chapters_lines(&lines, &self.rules);
+        self.parse_lines(&lines, &sections)
+    }
+}
+
+impl ParseCapability for TextParseCapability {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn formats(&self) -> &[&str] {
+        std::slice::from_ref(&self.fmt)
+    }
+    fn parse(&self, path: &Path) -> Result<RawDoc> {
+        let content = read_text(path)?;
+        Ok(self.parse_str(&content))
     }
 }
 
@@ -197,28 +218,38 @@ impl FormatPlugin for TextPlugin {
         }
     }
     fn assemble(&self, raw: &RawDoc) -> Document {
-        let items: Vec<&RawTextItem> = raw
+        let items: &[RawTextItem] = raw
             .pages
             .first()
-            .map(|p| p.items.iter().collect())
-            .unwrap_or_default();
-        let blocks: Vec<Block> = items
-            .iter()
-            .filter(|i| !i.text.trim().is_empty())
-            .map(|i| Block {
-                kind: if i.level.is_some() { BlockKind::Heading } else { BlockKind::Paragraph },
-                content: i.text.clone(),
-                level: i.level,
-                source: i.source,
-                confidence: i.confidence,
-                ..Default::default()
-            })
-            .collect();
-        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+            .map(|p| p.items.as_slice())
+            .unwrap_or(&[]);
+        let mut blocks: Vec<Block> = Vec::with_capacity(items.len());
+        let mut total_len = 0usize;
+        for i in items {
+            total_len += i.text.len();
+            if !i.text.trim().is_empty() {
+                blocks.push(Block {
+                    kind: if i.level.is_some() { BlockKind::Heading } else { BlockKind::Paragraph },
+                    content: i.text.clone(),
+                    level: i.level,
+                    source: i.source,
+                    confidence: i.confidence,
+                    ..Default::default()
+                });
+            }
+        }
+        let sep_len = items.len().saturating_sub(1) * 2;
+        let mut text = String::with_capacity(total_len + sep_len);
+        for (idx, i) in items.iter().enumerate() {
+            if idx > 0 {
+                text.push_str("\n\n");
+            }
+            text.push_str(&i.text);
+        }
         Document {
             pages: vec![Page {
                 blocks,
-                text: texts.join("\n\n"),
+                text,
                 ..Default::default()
             }],
             ..Default::default()

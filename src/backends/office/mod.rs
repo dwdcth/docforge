@@ -263,7 +263,7 @@ fn assemble(raw: &RawDoc, options: &OfficeOptions) -> crate::model::Document {
         .pages
         .iter()
         .map(|rp| {
-            let mut blocks: Vec<crate::model::Block> = Vec::new();
+            let mut blocks: Vec<crate::model::Block> = Vec::with_capacity(rp.items.len());
             // 内嵌位图（`ocr_images`）：docx/pptx 走 item（带文档位置），xlsx 只有
             // `rp.images`（drawing 里没有正文位置）——两者合并成 `Page.images`
             let mut images: Vec<crate::model::Image> =
@@ -307,7 +307,7 @@ fn assemble(raw: &RawDoc, options: &OfficeOptions) -> crate::model::Document {
                     ..Default::default()
                 };
             }
-            let mut parts: Vec<String> = Vec::new();
+            let mut parts: Vec<&str> = Vec::with_capacity(rp.items.len());
             for it in &rp.items {
                 // 图片项：只产 Image 块（content = ocr_text 或空串），不进页文本
                 // （对齐 Python `Block(kind=IMAGE, content=im.meta.get("ocr_text") or "")`）
@@ -335,7 +335,7 @@ fn assemble(raw: &RawDoc, options: &OfficeOptions) -> crate::model::Document {
                         ..Default::default()
                     });
                     if !it.text.is_empty() {
-                        parts.push(it.text.clone());
+                        parts.push(it.text.as_str());
                     }
                     continue;
                 }
@@ -373,7 +373,7 @@ fn assemble(raw: &RawDoc, options: &OfficeOptions) -> crate::model::Document {
                 block.meta = it.meta.clone();
                 // 信物透传（1:1 块原样赋给 Block；丢弃的空白 item 信物自然消失）
                 block.source_token = it.source_token;
-                parts.push(it.text.clone());
+                parts.push(it.text.as_str());
                 blocks.push(block);
             }
             // 块间用空行分隔（对齐 Python `blocks_to_text` 的 `sep="\n\n"`）；
@@ -649,11 +649,22 @@ pub(crate) fn table_item_with_header(
     rows: Vec<Vec<String>>,
     header_rows: usize,
 ) -> crate::plugin::RawTextItem {
-    let text = rows
+    let total_cap: usize = rows
         .iter()
-        .map(|r| r.join(","))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|r| r.iter().map(|c| c.len()).sum::<usize>() + r.len())
+        .sum();
+    let mut text = String::with_capacity(total_cap);
+    for (ri, r) in rows.iter().enumerate() {
+        if ri > 0 {
+            text.push('\n');
+        }
+        for (ci, c) in r.iter().enumerate() {
+            if ci > 0 {
+                text.push(',');
+            }
+            text.push_str(c);
+        }
+    }
     crate::plugin::RawTextItem {
         text,
         table: Some(crate::model::TableData { rows, header_rows }),

@@ -70,10 +70,10 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::backends::office::xlsx::XlsxRawBackend;
-use crate::backends::office::{open_zip, rel_entries, resolve_part, tags, zip_read_str, OfficePlugin};
+use crate::backends::office::{rel_entries, tags, OfficePlugin};
 use crate::emit::BiStrategy;
 use crate::error::{DocError, Result};
-use crate::plugin::{FormatPlugin as _, ParseCapability as _};
+use crate::plugin::FormatPlugin as _;
 
 use super::{Edit, EntryPayload, escape_xml_text, pair_map, write_entry_payload};
 
@@ -94,55 +94,27 @@ pub fn writeback_xlsx(
     let in_path = in_path.as_ref();
     let out = out.as_ref();
 
-    // 第一遍：docforge 重解析（默认装配：mark 合并策略 / 不截断 / 不读批注）
-    // 建立权威格单元流（xlsx 一 sheet = 一页一表，页面只有格单元）。
-    let raw = XlsxRawBackend::default().parse(in_path)?;
-    let doc = OfficePlugin::default().assemble(&raw);
+    // 单遍解析：复用 workbook/rels/content-types/SST/各 sheet XML 与条目名列表，
+    // 免二次开包与二次读取/解压全部 sheet XML。
+    let wb = XlsxRawBackend::default().parse_for_writeback(in_path)?;
+    let doc = OfficePlugin::default().assemble(&wb.raw);
     let units = crate::emit::to_translation_units(&doc);
     let map = pair_map(pairs);
     let mut report = crate::writeback::WritebackReport::default();
 
-    // 第二遍：ZIP 内逐 sheet 扫描格位，与单元流按文档序配对。这次 open_zip
-    // 是规划期的多部件扫描读取（workbook / rels / SST / 各 sheet），保持文
-    // 件路径不整读——≤64MB 整读 Cursor 的优化在 rewrite_zip_with_added 内部做。
-    let mut zip = open_zip(in_path)?;
-    let entry_names: Vec<String> = (0..zip.len())
-        .filter_map(|i| {
-            zip.by_index(i)
-                .ok()
-                .and_then(|f| f.name().ok().map(|n| n.to_string()))
-        })
-        .collect();
-    let wb_xml = zip_read_str(&mut zip, "xl/workbook.xml")?
-        .ok_or_else(|| DocError::corrupt("missing xl/workbook.xml"))?;
-    let sheets = sheet_entries(&wb_xml)?;
-    // sheet 部件名走 workbook rels（r:id → Target），不靠 `sheetN.xml` 序号猜
-    // （解析侧同口径；rel 缺失回退序号命名）
-    let rels_xml = zip_read_str(&mut zip, "xl/_rels/workbook.xml.rels")?;
-    let rels = rels_xml.as_deref().map(rel_entries).unwrap_or_default();
-    let parts: Vec<String> = sheets
-        .iter()
-        .enumerate()
-        .map(|(idx, (rid, _))| {
-            rels.iter()
-                .find(|(rel_id, rtype, _)| rel_id == rid && rtype.ends_with("/worksheet"))
-                .map(|(_, _, target)| resolve_part("xl", target))
-                .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", idx + 1))
-        })
-        .collect();
-
-    let sst = SharedStrings::load(&mut zip)?;
-    let ct_xml = zip_read_str(&mut zip, "[Content_Types].xml")?;
-    let mut sheet_xmls: Vec<String> = Vec::with_capacity(parts.len());
+    let entry_names = wb.entry_names;
+    let wb_xml = wb.wb_xml;
+    let rels_xml = wb.rels_xml;
+    let ct_xml = wb.ct_xml;
+    let parts = wb.parts;
+    let sheet_names = wb.sheet_names;
+    let sheet_xmls = wb.sheet_xmls;
+    let sst = SharedStrings { items: wb.sst_items };
     let mut slots: Vec<CellSlot> = Vec::new();
-    for (idx, part) in parts.iter().enumerate() {
-        let xml = zip_read_str(&mut zip, part)?.unwrap_or_default();
-        slots.extend(scan_sheet_slots(&xml, idx, &sst)?);
-        sheet_xmls.push(xml);
+    for (idx, xml) in sheet_xmls.iter().enumerate() {
+        slots.extend(scan_sheet_slots(xml, idx, &sst)?);
     }
-    drop(zip);
 
-    let sheet_names: Vec<String> = sheets.iter().map(|(_, name)| name.clone()).collect();
     let matched = matched_translations(&slots, &units, &map, &mut report);
 
     match strategy {
@@ -438,18 +410,17 @@ fn row_number(e: &quick_xml::events::BytesStart<'_>) -> Option<usize> {
         .and_then(|n| n.checked_sub(1))
 }
 
-/// A1 引用列字母 → 0-based 列号（解析侧同款：`A1`→0、`Z1`→25、`AA1`→26）。
+/// A1 引用列字母 → 0-based 列号（零分配字节扫描）。
 fn col_from_ref(r: &str) -> usize {
-    let letters: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
     let mut col = 0usize;
-    for c in letters.chars() {
-        col = col * 26 + (c.to_ascii_uppercase() as u8 - b'A' + 1) as usize;
+    for &b in r.as_bytes() {
+        if b.is_ascii_alphabetic() {
+            col = col * 26 + (b.to_ascii_uppercase() - b'A' + 1) as usize;
+        } else {
+            break;
+        }
     }
-    if col > 0 {
-        col - 1
-    } else {
-        0
-    }
+    col.saturating_sub(1)
 }
 
 /// 0-based 列号 → A1 列字母（含多字母列：`AA`、`AZ`、`ZZ`…；缺 `r` 引用的格
@@ -479,108 +450,9 @@ struct SharedStrings {
 }
 
 impl SharedStrings {
-    fn load(zip: &mut zip::ZipArchive<std::fs::File>) -> Result<Self> {
-        let items = match zip_read_str(zip, "xl/sharedStrings.xml")? {
-            Some(xml) => parse_sst_items(&xml)?,
-            None => Vec::new(),
-        };
-        Ok(SharedStrings { items })
-    }
-
     fn get(&self, idx: usize) -> Option<&str> {
         self.items.get(idx).map(|s| s.as_str())
     }
-}
-
-/// 解析 `<sst>` 中的 `<si>` 条目（与解析侧 `parse_sst_items` 同款）。
-fn parse_sst_items(xml: &str) -> Result<Vec<String>> {
-    let mut reader = Reader::from_str(xml);
-    // 不裁剪文本：`<si>` 收尾时 trim（实体两侧空格需保留）
-    let mut buf = Vec::new();
-    let mut items = Vec::new();
-    let mut in_t = false;
-    let mut text = String::new();
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => match e.name().local_name().as_ref() {
-                tags::SI => text.clear(),
-                tags::T => in_t = true,
-                _ => {}
-            },
-            Ok(Event::End(ref e)) => match e.name().local_name().as_ref() {
-                tags::SI => {
-                    items.push(text.trim().to_string());
-                    text.clear();
-                }
-                tags::T => in_t = false,
-                tags::SST => break,
-                _ => {}
-            },
-            Ok(Event::Text(ref e)) => {
-                if in_t {
-                    if let Ok(t) = quick_xml::escape::unescape(&e.xml10_content()) {
-                        text.push_str(&t);
-                    }
-                }
-            }
-            Ok(Event::GeneralRef(ref e)) => {
-                if in_t {
-                    crate::backends::office::push_general_ref(&mut text, e);
-                }
-            }
-            Ok(Event::CData(ref e)) => {
-                if in_t {
-                    text.push_str(e.as_ref());
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(DocError::corrupt(format!("SST parse error: {e}"))),
-            _ => {}
-        }
-        buf.clear();
-    }
-    Ok(items)
-}
-
-/// workbook.xml → `[(r:id, sheet 名)]`，保持文档序（与解析侧 `parse_sheet_names`
-/// 同款：属性按完整 QName 比较，`r:id` 与裸 `id` 区分）。
-fn sheet_entries(xml: &str) -> Result<Vec<(String, String)>> {
-    let mut reader = Reader::from_str(xml);
-    let mut buf = Vec::new();
-    let mut sheets = Vec::new();
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.name().local_name().as_ref() == "sheet" {
-                    let mut rid = String::new();
-                    let mut name = String::new();
-                    for attr in e.attributes().filter_map(|a| a.ok()) {
-                        match attr.key.as_ref() {
-                            "r:id" => rid = attr.value.to_string(),
-                            "name" => name = attr.value.to_string(),
-                            "id" if rid.is_empty() => rid = attr.value.to_string(),
-                            _ => {}
-                        }
-                    }
-                    if !name.is_empty() {
-                        sheets.push((rid, name));
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                if e.name().local_name().as_ref() == "workbook" {
-                    break;
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(DocError::corrupt(format!("workbook parse error: {e}"))),
-            _ => {}
-        }
-        buf.clear();
-    }
-    Ok(sheets)
 }
 
 // ---------------------------------------------------------------------------
@@ -951,10 +823,11 @@ fn repack_xlsx<R: std::io::Read + std::io::Seek>(
     let out_file = std::fs::File::create(&tmp).map_err(|e| {
         DocError::corrupt(format!("cannot create {}: {e}", tmp.display()))
     })?;
-    let mut zw = zip::ZipWriter::new(out_file);
+    let mut zw = zip::ZipWriter::new(std::io::BufWriter::with_capacity(64 * 1024, out_file));
     // 写入段收进闭包：任一条目写失败直接返回 Err，外层统一删临时件
     //（闭包内 by_index 可变借用 zip，需 FnMut 可变绑定）
-    let mut write = |zw: &mut zip::ZipWriter<std::fs::File>| -> Result<()> {
+    let mut write =
+        |zw: &mut zip::ZipWriter<std::io::BufWriter<std::fs::File>>| -> Result<()> {
         let opts = zip::write::SimpleFileOptions::default();
         for (idx, name) in &entries {
             if let Some((_, payload)) = replaced.iter().find(|(n, _)| n == name) {
@@ -979,7 +852,16 @@ fn repack_xlsx<R: std::io::Read + std::io::Seek>(
     };
     match write(&mut zw) {
         Ok(()) => match zw.finish() {
-            Ok(_) => super::commit_temp(&tmp, out_path),
+            Ok(mut bw) => {
+                use std::io::Write as _;
+                match bw.flush() {
+                    Ok(()) => super::commit_temp(&tmp, out_path),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err(DocError::corrupt(format!("ZIP 收尾失败: {e}")))
+                    }
+                }
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 Err(DocError::corrupt(format!("ZIP 收尾失败: {e}")))
@@ -999,6 +881,8 @@ fn repack_xlsx<R: std::io::Read + std::io::Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backends::office::open_zip;
+    use crate::plugin::ParseCapability as _;
     use std::io::Write as _;
     use std::path::PathBuf;
 

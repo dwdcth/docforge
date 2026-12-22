@@ -62,20 +62,22 @@ fn numeric_entity(body: &str) -> Option<char> {
     char::from_u32(code)
 }
 
-/// 解实体：`&amp;` 等命名实体与 `&#NN;` / `&#xHH;`；未知实体原样保留。
-/// （writeback::epub 的回写扫描同口径引用。）
-pub(crate) fn decode_entities(s: &str) -> String {
+/// 解实体并追加到 `out`：无 `&` 时零分配直接追加。
+pub(crate) fn decode_entities_into(s: &str, out: &mut String) {
     if !s.contains('&') {
-        return s.to_string();
+        out.push_str(s);
+        return;
     }
-    let mut out = String::with_capacity(s.len());
-    let mut iter = s.char_indices().peekable();
-    while let Some((i, c)) = iter.next() {
-        if c != '&' {
-            out.push(c);
-            continue;
-        }
-        let rest = &s[i..];
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'&') else {
+            out.push_str(&s[i..]);
+            break;
+        };
+        let amp = i + rel;
+        out.push_str(&s[i..amp]);
+        let rest = &s[amp..];
         let end = rest.find(';').filter(|e| *e <= 10);
         let decoded = end.and_then(|e| {
             let body = &rest[1..e];
@@ -84,18 +86,24 @@ pub(crate) fn decode_entities(s: &str) -> String {
         match (end, decoded) {
             (Some(e), Some(ch)) => {
                 out.push(ch);
-                let skip_to = i + e + 1;
-                while let Some((j, _)) = iter.peek() {
-                    if *j < skip_to {
-                        iter.next();
-                    } else {
-                        break;
-                    }
-                }
+                i = amp + e + 1;
             }
-            _ => out.push('&'),
+            _ => {
+                out.push('&');
+                i = amp + 1;
+            }
         }
     }
+}
+
+/// 解实体：`&amp;` 等命名实体与 `&#NN;` / `&#xHH;`；未知实体原样保留。
+/// （writeback::epub 的回写扫描同口径引用。）
+pub(crate) fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    decode_entities_into(s, &mut out);
     out
 }
 
@@ -117,12 +125,15 @@ pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
     None
 }
 
-/// 从原始标签文本提取属性值（`alt="x"` / `alt='x'`；无引号单 token）。
+/// 从原始标签文本提取属性值（`alt="x"` / `alt='x'`；无引号单 token，零中间小写分配）。
 fn extract_attr(raw: &str, name: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
-    let key = format!("{name}=");
-    let pos = lower.find(&key)?;
-    let rest = raw[pos + key.len()..].trim_start();
+    let raw_bytes = raw.as_bytes();
+    let name_bytes = name.as_bytes();
+    let needle_len = name_bytes.len() + 1;
+    let pos = raw_bytes.windows(needle_len).position(|w| {
+        w[name_bytes.len()] == b'=' && w[..name_bytes.len()].eq_ignore_ascii_case(name_bytes)
+    })?;
+    let rest = raw[pos + needle_len..].trim_start();
     // 带引号：取到闭合引号（值可含空格）；无引号：取到空白/标签边界
     let (v, end_ch): (&str, &[char]) = if let Some(v) = rest.strip_prefix('"') {
         (v, &['"'])
@@ -140,7 +151,25 @@ fn extract_attr(raw: &str, name: &str) -> Option<String> {
     }
 }
 
+/// 栈缓冲小写标签名（常见 ≤32 字节 ASCII 标签零堆分配）。
+pub(crate) fn tag_name_cow<'a>(raw: &str, buf: &'a mut [u8; 32]) -> std::borrow::Cow<'a, str> {
+    let token = raw
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .next()
+        .unwrap_or("");
+    if token.is_ascii() && token.len() <= buf.len() {
+        for (dst, &b) in buf.iter_mut().zip(token.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let s = std::str::from_utf8(&buf[..token.len()]).expect("ASCII bytes are valid UTF-8");
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(token.to_ascii_lowercase())
+    }
+}
+
 /// 标签名（小写化；writeback::epub 同口径引用）。
+#[allow(dead_code)]
 pub(crate) fn tag_name(raw: &str) -> String {
     raw.split(|c: char| c.is_whitespace() || c == '/')
         .next()
@@ -295,11 +324,10 @@ impl Collector {
         if self.skip_depth > 0 || data.is_empty() {
             return;
         }
-        let decoded = decode_entities(data);
         if self.row.is_some() {
-            self.cell.push_str(&decoded); // 表格内：文本只进单元格
+            decode_entities_into(data, &mut self.cell); // 表格内：文本只进单元格
         } else {
-            self.buf.push_str(&decoded);
+            decode_entities_into(data, &mut self.buf);
         }
     }
 
@@ -354,15 +382,14 @@ fn find_math_close(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = start;
     let mut depth = 1usize;
+    let mut tag_buf = [0u8; 32];
     while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
+        let rel_lt = bytes[i..].iter().position(|&b| b == b'<')?;
+        i += rel_lt;
         let rel = find_tag_end(&text[i..])?;
         let trimmed = text[i + 1..i + rel].trim();
         if let Some(close) = trimmed.strip_prefix('/') {
-            if tag_name(close) == "math" {
+            if tag_name_cow(close, &mut tag_buf) == "math" {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i + rel + 1);
@@ -371,7 +398,7 @@ fn find_math_close(text: &str, start: usize) -> Option<usize> {
         } else if !trimmed.starts_with('!')
             && !trimmed.starts_with('?')
             && !trimmed.ends_with('/')
-            && tag_name(trimmed) == "math"
+            && tag_name_cow(trimmed, &mut tag_buf) == "math"
         {
             depth += 1;
         }
@@ -386,12 +413,13 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut text_start = 0usize;
+    let mut tag_buf = [0u8; 32];
 
     while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel_lt;
         if text_start < i {
             collector.on_text(&text[text_start..i]);
         }
@@ -409,12 +437,13 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
                 let raw = &text[i + 1..i + rel];
                 let trimmed = raw.trim();
                 if let Some(name) = trimmed.strip_prefix('/') {
-                    collector.end_tag(&tag_name(name));
+                    let t = tag_name_cow(name, &mut tag_buf);
+                    collector.end_tag(&t);
                 } else if !trimmed.is_empty()
                     && !trimmed.starts_with('!')
                     && !trimmed.starts_with('?')
                 {
-                    let name = tag_name(trimmed);
+                    let name = tag_name_cow(trimmed, &mut tag_buf);
                     if name == "img" {
                         // img 是 void 元素：不进开闭栈，直接产块（修补 ②）
                         collector.on_img(extract_attr(trimmed, "alt"), extract_attr(trimmed, "src"));
@@ -485,12 +514,25 @@ impl FormatPlugin for HtmlPlugin {
             .map(|i| i.text.as_str())
             .unwrap_or_default();
         let blocks = parse_blocks(text);
-        let page_text = blocks
-            .iter()
-            .filter(|b| !b.content.is_empty())
-            .map(|b| b.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let mut cap = 0usize;
+        let mut non_empty = 0usize;
+        for b in &blocks {
+            if !b.content.is_empty() {
+                cap += b.content.len();
+                non_empty += 1;
+            }
+        }
+        let mut page_text = String::with_capacity(cap + non_empty.saturating_sub(1) * 2);
+        let mut first = true;
+        for b in &blocks {
+            if !b.content.is_empty() {
+                if !first {
+                    page_text.push_str("\n\n");
+                }
+                first = false;
+                page_text.push_str(&b.content);
+            }
+        }
         Document {
             pages: vec![Page {
                 blocks,

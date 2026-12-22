@@ -203,8 +203,7 @@ impl Walker {
     }
 
     fn push_para(&mut self) {
-        let content = std::mem::take(&mut self.para);
-        let content = content.trim();
+        let content = self.para.trim();
         if !content.is_empty() {
             self.blocks.push(Block {
                 kind: BlockKind::Paragraph,
@@ -212,6 +211,7 @@ impl Walker {
                 ..Default::default()
             });
         }
+        self.para.clear();
     }
 
     fn start_tag(&mut self, tag: Tag<'_>) {

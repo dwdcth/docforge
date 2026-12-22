@@ -505,10 +505,29 @@ impl ParseCapability for ArchiveRawBackend {
         &["zip", "rar", "7z"]
     }
     fn parse(&self, path: &Path) -> Result<RawDoc> {
-        let head = std::fs::read(path).map_err(|e| {
-            DocError::corrupt(format!("文件不存在或不可读 {}: {e}", path.display()))
-        })?;
-        let head = &head[..head.len().min(8)];
+        // 仅读取前 8 字节做 magic 嗅探，避免对 ZIP 双倍整读及对 RAR/7z 无谓整读。
+        let mut head_buf = [0u8; 8];
+        let mut head_len = 0usize;
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(path).map_err(|e| {
+                DocError::corrupt(format!("文件不存在或不可读 {}: {e}", path.display()))
+            })?;
+            while head_len < head_buf.len() {
+                match f.read(&mut head_buf[head_len..]) {
+                    Ok(0) => break,
+                    Ok(n) => head_len += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(DocError::corrupt(format!(
+                            "文件不存在或不可读 {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        let head = &head_buf[..head_len];
         // 扩展名匹配只在 ASCII 集合上发生，lossy 转换不影响判定（非 UTF-8
         // 字节名里的 ASCII 扩展名原样保留）
         let ext = ext_of(&path.to_string_lossy()).unwrap_or_default();

@@ -214,26 +214,127 @@ struct SheetContent {
     images: Vec<RawImage>,
 }
 
-/// 读一个 sheet：XML → 行；批注/内嵌图按需再读同部件（顺序与 Python 一致）。
+/// 回写侧共用的单遍 XLSX 解析产物，避免二次开包读取 workbook/rels/SST/各 sheet XML。
+#[cfg(feature = "xlsx")]
+pub(crate) struct XlsxWritebackData {
+    pub(crate) raw: RawDoc,
+    pub(crate) entry_names: Vec<String>,
+    pub(crate) wb_xml: String,
+    pub(crate) rels_xml: Option<String>,
+    pub(crate) ct_xml: Option<String>,
+    pub(crate) parts: Vec<String>,
+    pub(crate) sheet_names: Vec<String>,
+    pub(crate) sheet_xmls: Vec<String>,
+    pub(crate) sst_items: Vec<String>,
+}
+
+impl XlsxRawBackend {
+    /// 单遍解析 XLSX 并保留回写侧所需的原始 XML 与共享字符串表。
+    pub(crate) fn parse_for_writeback(&self, path: &Path) -> Result<XlsxWritebackData> {
+        let mut zip = super::open_zip(path)?;
+        let entry_names: Vec<String> = zip
+            .file_names()
+            .filter_map(std::result::Result::ok)
+            .map(|n| n.into_owned())
+            .collect();
+        let wb_xml = zip_read_str(&mut zip, "xl/workbook.xml")?
+            .ok_or_else(|| DocError::corrupt("missing xl/workbook.xml"))?;
+        let mut sheet_pairs = parse_sheet_names(&wb_xml)?;
+        if self.max_sheets > 0 {
+            sheet_pairs.truncate(self.max_sheets);
+        }
+        let rels_xml = zip_read_str(&mut zip, "xl/_rels/workbook.xml.rels")?;
+        let rels = rels_xml
+            .as_deref()
+            .map(super::rel_entries)
+            .unwrap_or_default();
+        let ct_xml = zip_read_str(&mut zip, "[Content_Types].xml")?;
+        let sst = SharedStrings::new(&mut zip)?;
+        let styles = Styles::new(&mut zip)?;
+        let budget = super::truncate_budget(path, self.truncate_threshold, self.truncate_size);
+        let mut used = 0usize;
+        let mut truncated = false;
+
+        let jobs: Vec<SheetJob> = sheet_pairs
+            .iter()
+            .enumerate()
+            .map(|(idx, (rid, name))| SheetJob {
+                name: name.clone(),
+                part: rels
+                    .iter()
+                    .find(|(rel_id, rtype, _)| rel_id == rid && rtype.ends_with("/worksheet"))
+                    .map(|(_, _, target)| super::resolve_part("xl", target))
+                    .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", idx + 1)),
+            })
+            .collect();
+
+        let mut pages: Vec<RawPage> = Vec::with_capacity(jobs.len());
+        let mut sheet_xmls: Vec<String> = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            let xml = zip_read_str(&mut zip, &job.part)?.unwrap_or_default();
+            let content = parse_sheet_content_from_xml(
+                &mut zip,
+                &job.part,
+                &xml,
+                &sst,
+                &styles,
+                self.include_regions,
+                self.ocr_images,
+                self.merge_cell_policy,
+            )?;
+            sheet_xmls.push(xml);
+            pages.push(sheet_page(
+                &job.name,
+                content,
+                &mut used,
+                budget,
+                &mut truncated,
+            ));
+            if truncated {
+                break;
+            }
+        }
+        if pages.is_empty() {
+            return Err(DocError::corrupt("workbook 中没有任何 sheet"));
+        }
+        let parts = jobs.iter().map(|j| j.part.clone()).collect();
+        let sheet_names = jobs.into_iter().map(|j| j.name).collect();
+        Ok(XlsxWritebackData {
+            raw: RawDoc {
+                pages,
+                ..Default::default()
+            },
+            entry_names,
+            wb_xml,
+            rels_xml,
+            ct_xml,
+            parts,
+            sheet_names,
+            sheet_xmls,
+            sst_items: sst.items,
+        })
+    }
+}
+
+/// 从已读取的 sheet XML 解析行/列/元信息，并按需读批注/内嵌图。
 #[allow(clippy::too_many_arguments)]
-fn parse_sheet_content(
+fn parse_sheet_content_from_xml(
     zip: &mut zip::ZipArchive<std::fs::File>,
     part: &str,
+    xml: &str,
     sst: &SharedStrings,
     styles: &Styles,
     include_regions: bool,
     ocr_images: bool,
     merge_cell_policy: MergeCellPolicy,
 ) -> Result<SheetContent> {
-    let xml = zip_read_str(zip, part)?.unwrap_or_default();
-    let parsed = parse_sheet_rows(&xml, sst, styles)?;
-    let mut meta = parse_sheet_meta(&xml);
+    let (parsed, mut meta) = parse_sheet_rows_and_meta(xml, sst, styles)?;
     // 合并单元格处置（默认 `mark`：只标注，不改行数据 → 与历史输出逐字节一致）
     let rows = match merge_cell_policy {
-        MergeCellPolicy::Mark => parsed.iter().map(ParsedRow::texts).collect(),
+        MergeCellPolicy::Mark => parsed.into_iter().map(ParsedRow::into_texts).collect(),
         MergeCellPolicy::Ignore => {
             meta.merges.clear();
-            parsed.iter().map(ParsedRow::texts).collect()
+            parsed.into_iter().map(ParsedRow::into_texts).collect()
         }
         MergeCellPolicy::Expand => expand_merges(&parsed, &meta.merges),
     };
@@ -255,6 +356,30 @@ fn parse_sheet_content(
         comments,
         images,
     })
+}
+
+/// 读一个 sheet：XML → 行；批注/内嵌图按需再读同部件（顺序与 Python 一致）。
+#[allow(clippy::too_many_arguments)]
+fn parse_sheet_content(
+    zip: &mut zip::ZipArchive<std::fs::File>,
+    part: &str,
+    sst: &SharedStrings,
+    styles: &Styles,
+    include_regions: bool,
+    ocr_images: bool,
+    merge_cell_policy: MergeCellPolicy,
+) -> Result<SheetContent> {
+    let xml = zip_read_str(zip, part)?.unwrap_or_default();
+    parse_sheet_content_from_xml(
+        zip,
+        part,
+        &xml,
+        sst,
+        styles,
+        include_regions,
+        ocr_images,
+        merge_cell_policy,
+    )
 }
 
 /// 应用截断预算并组装成页（累计量 `used` / `truncated` 由调用方持有）。
@@ -651,6 +776,7 @@ struct SheetMeta {
 /// 结果是 1 行表头（不做「冻结 3 行 = 3 行表头」的细分——Python 也只给 1）。
 /// 解析失败一律返回空元信息：表头/合并标注是锦上添花，不该把整张表拖成 corrupt
 /// （sheet 本身的语法错误由 `parse_sheet_rows` 报）。
+#[cfg(test)]
 fn parse_sheet_meta(xml: &str) -> SheetMeta {
     let mut meta = SheetMeta::default();
     let mut reader = Reader::from_str(xml);
@@ -904,7 +1030,12 @@ struct ParsedRow {
 }
 
 impl ParsedRow {
-    /// 紧凑文本（丢空单元格，历史行为）
+    /// 紧凑文本（消费所有权，避免克隆所有单元格字符串）。
+    fn into_texts(self) -> Vec<String> {
+        self.cells.into_iter().map(|(_, t)| t).collect()
+    }
+    /// 紧凑文本（丢空单元格，历史行为，测试用）。
+    #[cfg(test)]
     fn texts(&self) -> Vec<String> {
         self.cells.iter().map(|(_, t)| t.clone()).collect()
     }
@@ -978,18 +1109,34 @@ fn expand_merges(rows: &[ParsedRow], merges: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// 解析 sheet 中的行/列单元格。
-fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<Vec<ParsedRow>> {
+/// A1 引用列字母 → 0-based 列号（零分配字节扫描）。
+fn col_from_ref(r: &str) -> usize {
+    let mut col = 0usize;
+    for &b in r.as_bytes() {
+        if b.is_ascii_alphabetic() {
+            col = col * 26 + (b.to_ascii_uppercase() - b'A' + 1) as usize;
+        } else {
+            break;
+        }
+    }
+    col.saturating_sub(1)
+}
+
+/// 单遍解析 sheet 行/列单元格与元信息（冻结窗格 `pane` + `mergeCell`），免二次 XML 扫描。
+fn parse_sheet_rows_and_meta(
+    xml: &str,
+    sst: &SharedStrings,
+    styles: &Styles,
+) -> Result<(Vec<ParsedRow>, SheetMeta)> {
     let mut reader = Reader::from_str(xml);
     // 不裁剪文本：空白由消费者 trim（实体两侧空格需保留，见 GeneralRef 分支）
     let mut buf = Vec::new();
     let mut rows: Vec<ParsedRow> = Vec::new();
+    let mut meta = SheetMeta::default();
     let mut current_row: Vec<(usize, String)> = Vec::new(); // (col_idx, text)
-                                                            // 行号：优先 `<row r="N">`，缺 `r` 时按出现顺序补位。空行不产出行，
-                                                            // 但序号必须继续走（否则后面的合并区会整体错行）
     let mut row_seq = 0usize;
     let mut row_ref: Option<usize> = None;
-    let mut cell_ref = String::new();
+    let mut cell_col: Option<usize> = None;
     let mut cell_type = 's'; // s = shared string, n = number, b = boolean, e = error, str = inline
     let mut cell_style: Option<usize> = None;
     let mut cell_value = String::new();
@@ -997,19 +1144,32 @@ fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<V
     let mut in_is = false;
     let mut in_is_t = false;
 
-    // regex 用于解析列号：如 "A1" -> 0, "Z1" -> 25, "AA1" -> 26
-    fn col_from_ref(r: &str) -> usize {
-        let letters: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-        let mut col = 0usize;
-        for c in letters.chars() {
-            col = col * 26 + (c.to_ascii_uppercase() as u8 - b'A' + 1) as usize;
+    let handle_meta = |e: &quick_xml::events::BytesStart<'_>, meta: &mut SheetMeta| {
+        match e.name().local_name().as_ref() {
+            "pane" => {
+                let mut frozen = false;
+                let mut y_split = 0i64;
+                for attr in e.attributes().filter_map(|a| a.ok()) {
+                    match attr.key.as_ref() {
+                        "state" => frozen = attr.value.as_ref() == "frozen",
+                        "ySplit" => y_split = attr.value.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                if frozen && y_split > 0 {
+                    meta.header_rows = 1;
+                }
+            }
+            "mergeCell" => {
+                for attr in e.attributes().filter_map(|a| a.ok()) {
+                    if attr.key.as_ref() == "ref" && !attr.value.is_empty() {
+                        meta.merges.push(attr.value.to_string());
+                    }
+                }
+            }
+            _ => {}
         }
-        if col > 0 {
-            col - 1
-        } else {
-            0
-        }
-    }
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1020,10 +1180,12 @@ fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<V
                         cell_type = 's';
                         cell_style = None;
                         cell_value.clear();
-                        cell_ref.clear();
+                        cell_col = None;
                         for attr in e.attributes().filter_map(|a| a.ok()) {
                             match attr.key.as_ref() {
-                                "r" => cell_ref = attr.value.to_string(),
+                                "r" if !attr.value.is_empty() => {
+                                    cell_col = Some(col_from_ref(attr.value.as_ref()));
+                                }
                                 "t" => {
                                     // t: s=shared string, n=number, b=boolean, e=error, str=inlineStr
                                     cell_type = match attr.value.as_ref() {
@@ -1047,6 +1209,7 @@ fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<V
                         in_is = true;
                     }
                     super::tags::T if in_is => in_is_t = true,
+                    "pane" | "mergeCell" => handle_meta(e, &mut meta),
                     _ => {}
                 }
             }
@@ -1059,29 +1222,20 @@ fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<V
                                 let idx: usize = cell_value.trim().parse().unwrap_or(0);
                                 sst.get(idx).unwrap_or("").to_string()
                             }
-                            'i' => {
-                                // inline string: <is><t>...</t></is>，文本已在 cell_value 中
-                                cell_value.trim().to_string()
-                            }
+                            'i' => cell_value.trim().to_string(),
                             'b' => {
-                                // 匹配 Python: True/False 而非 TRUE/FALSE
                                 if cell_value.trim() == "1" {
                                     "True".to_string()
                                 } else {
                                     "False".to_string()
                                 }
                             }
-                            'e' => {
-                                // 匹配 Python: 前缀 "ERROR:"
-                                format!("ERROR:{}", cell_value.trim())
-                            }
-                            // 'n' or default: 纯数字或日期
+                            'e' => format!("ERROR:{}", cell_value.trim()),
                             _ => {
                                 let val = cell_value.trim();
                                 if val.is_empty() {
                                     String::new()
                                 } else if styles.is_date_format(cell_style) {
-                                    // 日期：按格式代码格式化
                                     if let Ok(num) = val.parse::<f64>() {
                                         if let Some(code) = styles.code_for(cell_style) {
                                             format_excel_date(num, code)
@@ -1092,28 +1246,20 @@ fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<V
                                         format!("num:{}", val)
                                     }
                                 } else {
-                                    // 数值：去科学记数法、去前导零
                                     format_number(val)
                                 }
                             }
                         };
 
-                        // `<c>` 省略 `r` 时按 Excel 规范「紧跟上一个单元格」定列：
-                        // 不能一律当 0 列——紧凑输出（`texts`）靠稳定排序看不出问题，
-                        // 但 `merge_cell_policy = expand` 要按列号定位，全 0 会互相覆盖
-                        let col = if cell_ref.is_empty() {
+                        let col = cell_col.unwrap_or_else(|| {
                             current_row.last().map_or(0, |(c, _)| c + 1)
-                        } else {
-                            col_from_ref(&cell_ref)
-                        };
+                        });
                         current_row.push((col, text));
                         in_v = false;
                         in_is = false;
                         in_is_t = false;
                     }
                     super::tags::ROW => {
-                        // 排序并输出行；整行空白不产出记录
-                        // （对齐 Python `_read_sheet`：`if any(c.strip() for c in cur)`）
                         let number = row_ref.take().unwrap_or(row_seq);
                         row_seq = number.saturating_add(1);
                         current_row.sort_by_key(|(col, _)| *col);
@@ -1135,14 +1281,15 @@ fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<V
                     _ => {}
                 }
             }
-            // `<row r="5"/>`：无单元格的空行不产出记录，但序号要跟着走
-            Ok(Event::Empty(ref e)) => {
-                if e.name().local_name().as_ref() == super::tags::ROW {
+            Ok(Event::Empty(ref e)) => match e.name().local_name().as_ref() {
+                super::tags::ROW => {
                     if let Some(n) = row_number(e) {
                         row_seq = n.saturating_add(1);
                     }
                 }
-            }
+                "pane" | "mergeCell" => handle_meta(e, &mut meta),
+                _ => {}
+            },
             Ok(Event::Text(ref e)) => {
                 if in_v || in_is_t {
                     let raw = e.xml10_content();
@@ -1168,7 +1315,6 @@ fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<V
         buf.clear();
     }
 
-    // 收尾：XML 被截断时最后一行可能没有 `</row>`（Python 同样补一次）
     current_row.sort_by_key(|(col, _)| *col);
     if current_row.iter().any(|(_, t)| !t.trim().is_empty()) {
         let number = row_ref.take().unwrap_or(row_seq);
@@ -1177,7 +1323,13 @@ fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<V
             cells: current_row,
         });
     }
-    Ok(rows)
+    Ok((rows, meta))
+}
+
+/// 解析 sheet 中的行/列单元格（测试包装）。
+#[cfg(test)]
+fn parse_sheet_rows(xml: &str, sst: &SharedStrings, styles: &Styles) -> Result<Vec<ParsedRow>> {
+    parse_sheet_rows_and_meta(xml, sst, styles).map(|(rows, _)| rows)
 }
 
 #[cfg(test)]
