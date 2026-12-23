@@ -84,19 +84,33 @@ pub use txt::writeback_txt;
 #[cfg(feature = "xlsx")]
 pub use xlsx::writeback_xlsx;
 
+/// XML / XHTML 文本节点转义追加（无特殊字节时单次 `push_str`，零中间分配）。
+pub(crate) fn escape_xml_text_into(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(esc);
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+}
+
 /// XML / XHTML 文本节点的最小转义：`&` `<` `>`（属性场景不经过此函数——
 /// 本模块只写固定属性值）。译文与追加段统一走这里。
 #[allow(dead_code)]
 pub(crate) fn escape_xml_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
+    if !s.as_bytes().iter().any(|&b| matches!(b, b'&' | b'<' | b'>')) {
+        return s.to_owned();
     }
+    let mut out = String::with_capacity(s.len() + 8);
+    escape_xml_text_into(s, &mut out);
     out
 }
 
@@ -160,17 +174,22 @@ pub(crate) enum EntryPayload<'a> {
 /// 应用语义与 [`apply_edits`] 逐字节一致：同一排序键（Insert→pos、
 /// Replace→start）同一稳定序、同一「重叠区间保守丢弃后到者」守卫、同一
 /// 切片顺序——因此对同一编辑集，直写产物 = 拼接产物。
+fn edit_start(e: &Edit) -> usize {
+    match e {
+        Edit::Insert(p, _) => *p,
+        Edit::Replace(s, _, _) => *s,
+    }
+}
+
 fn write_spans<W: std::io::Write>(
     w: &mut W,
     original: &str,
     edits: &[Edit],
 ) -> std::io::Result<()> {
-    // W 的泛型界已带入 Write trait（write_all 直接可用），无需再 import。
-    let mut items: Vec<&Edit> = edits.iter().collect();
-    items.sort_by_key(|e| match e {
-        Edit::Insert(p, _) => *p,
-        Edit::Replace(s, _, _) => *s,
-    });
+    // 若编辑序列已按起点有序（docx/xlsx/epub 常规路径），直接顺序遍历省掉 Vec<&Edit> 分配与排序。
+    let already_sorted = edits.windows(2).all(|p| edit_start(&p[0]) <= edit_start(&p[1]));
+    let sorted_refs: Vec<&Edit>;
+    let iter_sorted: &[&Edit];
     // 批冲缓冲：逐编辑两次 write_all 会在万级编辑量下产生显著的逐次调用
     // 开销（下游是压缩器/文件流）；攒 64KB 一冲，内存 O(64KB)、写入次数
     // 降三个量级——流式的内存收益与整写的吞吐兼得（实测对照见 BENCHMARK.md）。
@@ -184,22 +203,45 @@ fn write_spans<W: std::io::Write>(
         Ok(())
     };
     let mut cursor = 0usize;
-    for e in items {
-        let (s, end, txt) = match e {
-            Edit::Insert(p, t) => (*p, *p, t),
-            Edit::Replace(s, e, t) => (*s, *e, t),
-        };
-        if s < cursor {
-            continue; // 区间重叠（不应发生）：保守丢弃后到的——与 apply_edits 同款
+    let orig_bytes = original.as_bytes();
+    if already_sorted {
+        for e in edits {
+            let (s, end, txt) = match e {
+                Edit::Insert(p, t) => (*p, *p, t),
+                Edit::Replace(s, e, t) => (*s, *e, t),
+            };
+            if s < cursor {
+                continue;
+            }
+            buf.extend_from_slice(orig_bytes.get(cursor..s).unwrap_or_default());
+            buf.extend_from_slice(txt.as_bytes());
+            cursor = end;
+            if buf.len() >= FLUSH {
+                flush(&mut buf, w)?;
+            }
         }
-        buf.extend_from_slice(original.as_bytes().get(cursor..s).unwrap_or_default());
-        buf.extend_from_slice(txt.as_bytes());
-        cursor = end;
-        if buf.len() >= FLUSH {
-            flush(&mut buf, w)?;
+    } else {
+        let mut items: Vec<&Edit> = edits.iter().collect();
+        items.sort_by_key(|e| edit_start(e));
+        sorted_refs = items;
+        iter_sorted = &sorted_refs;
+        for e in iter_sorted {
+            let (s, end, txt) = match e {
+                Edit::Insert(p, t) => (*p, *p, t),
+                Edit::Replace(s, e, t) => (*s, *e, t),
+            };
+            if s < cursor {
+                continue;
+            }
+            buf.extend_from_slice(orig_bytes.get(cursor..s).unwrap_or_default());
+            buf.extend_from_slice(txt.as_bytes());
+            cursor = end;
+            if buf.len() >= FLUSH {
+                flush(&mut buf, w)?;
+            }
         }
     }
-    buf.extend_from_slice(original.as_bytes().get(cursor..).unwrap_or(&[]));
+    buf.extend_from_slice(orig_bytes.get(cursor..).unwrap_or(&[]));
     flush(&mut buf, w)
 }
 

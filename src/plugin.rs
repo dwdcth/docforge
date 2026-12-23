@@ -198,4 +198,13 @@ pub trait FormatPlugin: Send + Sync {
     /// 语义的载体，拿不到插件对 title/authors/language 的解释权——因此最小
     /// 侵入面是这个后置钩子：raw（原文未剥）与 doc（已组装）此刻都在手上。
     fn enrich_meta(&self, _raw: &RawDoc, _doc: &mut crate::model::Document) {}
+
+    /// 消费 `RawDoc` 组装为 `Document` 并执行 `enrich_meta` 后置钩子。
+    /// 默认转发到 `assemble(&raw) + enrich_meta(&raw, &mut doc)`（外部自定义插件零改动）；
+    /// 内置插件可覆盖以直接 move `String`/`TableData`/`Vec`，消除整文档双份克隆。
+    fn assemble_into(&self, raw: RawDoc) -> crate::model::Document {
+        let mut doc = self.assemble(&raw);
+        self.enrich_meta(&raw, &mut doc);
+        doc
+    }
 }

@@ -251,6 +251,222 @@ impl FormatPlugin for OfficePlugin {
     fn assemble(&self, raw: &RawDoc) -> crate::model::Document {
         assemble(raw, &self.options)
     }
+    fn assemble_into(&self, raw: RawDoc) -> crate::model::Document {
+        assemble_owned(raw, &self.options)
+    }
+}
+
+/// `RawDoc` → `Document`（消费版，零克隆 move `String`/`TableData`/`Vec`）。
+fn assemble_owned(raw: RawDoc, options: &OfficeOptions) -> crate::model::Document {
+    let pages: Vec<crate::model::Page> = raw
+        .pages
+        .into_iter()
+        .map(|rp| {
+            let mut blocks: Vec<crate::model::Block> = Vec::with_capacity(rp.items.len());
+            let mut images: Vec<crate::model::Image> = rp
+                .images
+                .into_iter()
+                .map(|im| crate::model::Image {
+                    data: im.data,
+                    bbox: im.bbox,
+                    ocr_text: im.ocr_text,
+                    ..Default::default()
+                })
+                .collect();
+            if let Some(flat) = rp.flat_text {
+                for it in rp.items {
+                    if let Some(im) = it.image {
+                        images.push(crate::model::Image {
+                            data: im.data,
+                            bbox: im.bbox,
+                            ocr_text: im.ocr_text,
+                            ..Default::default()
+                        });
+                    }
+                }
+                for line in flat.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    blocks.push(crate::model::Block {
+                        kind: crate::model::BlockKind::Paragraph,
+                        content: trimmed.to_string(),
+                        ..Default::default()
+                    });
+                }
+                if options.include_regions {
+                    push_region_notes_owned(&mut blocks, rp.regions, rp.comments);
+                }
+                return crate::model::Page {
+                    name: rp.name,
+                    blocks,
+                    text: flat,
+                    images,
+                    ..Default::default()
+                };
+            }
+            let text_cap: usize = rp
+                .items
+                .iter()
+                .filter(|it| it.image.is_none() && !it.text.is_empty())
+                .map(|it| it.text.len() + 2)
+                .sum();
+            let mut text = String::with_capacity(text_cap);
+            let mut has_text = false;
+            for it in rp.items {
+                if let Some(im) = it.image {
+                    let ocr = im.ocr_text.clone().unwrap_or_default();
+                    images.push(crate::model::Image {
+                        data: im.data,
+                        bbox: im.bbox,
+                        ocr_text: im.ocr_text,
+                        ..Default::default()
+                    });
+                    blocks.push(crate::model::Block {
+                        kind: crate::model::BlockKind::Image,
+                        content: ocr,
+                        source_token: it.source_token,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                if let Some(t) = it.table {
+                    let header = t.rows.first().map(|r| r.join(" | ")).unwrap_or_default();
+                    blocks.push(crate::model::Block {
+                        kind: crate::model::BlockKind::Table,
+                        content: header,
+                        table: Some(t),
+                        meta: it.meta,
+                        source_token: it.source_token,
+                        ..Default::default()
+                    });
+                    if !it.text.is_empty() {
+                        if has_text {
+                            text.push_str("\n\n");
+                        }
+                        has_text = true;
+                        text.push_str(&it.text);
+                    }
+                    continue;
+                }
+                if it.text.trim().is_empty() {
+                    continue;
+                }
+                if has_text {
+                    text.push_str("\n\n");
+                }
+                has_text = true;
+                text.push_str(&it.text);
+                let mut block = if it.chart {
+                    crate::model::Block {
+                        kind: crate::model::BlockKind::Chart,
+                        content: it.text,
+                        ..Default::default()
+                    }
+                } else if let Some(lv) = it.level {
+                    crate::model::Block {
+                        kind: crate::model::BlockKind::Heading,
+                        content: it.text,
+                        level: Some(lv.clamp(1, 6)),
+                        ..Default::default()
+                    }
+                } else if let Some(ordered) = it.list {
+                    crate::model::Block {
+                        kind: crate::model::BlockKind::List,
+                        content: it.text,
+                        ordered: Some(ordered),
+                        ..Default::default()
+                    }
+                } else {
+                    crate::model::Block {
+                        kind: crate::model::BlockKind::Paragraph,
+                        content: it.text,
+                        ..Default::default()
+                    }
+                };
+                block.meta = it.meta;
+                block.source_token = it.source_token;
+                blocks.push(block);
+            }
+            if let Some(notes) = rp.notes.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                if options.include_regions {
+                    let mut meta = std::collections::BTreeMap::new();
+                    meta.insert(
+                        "region".to_string(),
+                        crate::model::MetaValue::from("notes"),
+                    );
+                    blocks.push(crate::model::Block {
+                        kind: crate::model::BlockKind::Note,
+                        content: notes.to_string(),
+                        meta,
+                        ..Default::default()
+                    });
+                }
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(notes);
+            }
+            if options.include_regions {
+                push_region_notes_owned(&mut blocks, rp.regions, rp.comments);
+            }
+            crate::model::Page {
+                name: rp.name,
+                blocks,
+                text,
+                images,
+                ..Default::default()
+            }
+        })
+        .collect();
+    crate::model::Document {
+        pages,
+        ..Default::default()
+    }
+}
+
+fn push_region_notes_owned(
+    blocks: &mut Vec<crate::model::Block>,
+    regions: Vec<crate::plugin::RawRegion>,
+    comments: Vec<crate::plugin::RawComment>,
+) {
+    for region in regions {
+        if region.text.trim().is_empty() {
+            continue;
+        }
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert(
+            "region".to_string(),
+            crate::model::MetaValue::Str(region.kind),
+        );
+        blocks.push(crate::model::Block {
+            kind: crate::model::BlockKind::Note,
+            content: region.text,
+            meta,
+            ..Default::default()
+        });
+    }
+    for comment in comments {
+        if comment.text.trim().is_empty() {
+            continue;
+        }
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert(
+            "cell".to_string(),
+            crate::model::MetaValue::Str(comment.cell),
+        );
+        meta.insert(
+            "region".to_string(),
+            crate::model::MetaValue::from("comment"),
+        );
+        blocks.push(crate::model::Block {
+            kind: crate::model::BlockKind::Note,
+            content: comment.text,
+            meta,
+            ..Default::default()
+        });
+    }
 }
 
 /// `RawDoc` → `Document`（`OfficePlugin` 的实际实现；选项通过注册时注入，见 [`OfficeOptions`]）。

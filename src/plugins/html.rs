@@ -110,8 +110,15 @@ pub(crate) fn decode_entities(s: &str) -> String {
 /// 引号感知的标签结束查找：属性值内的 `>` 不算标签边界（docforge 修补 ①）。
 /// （writeback::epub 的回写扫描同口径引用。）
 pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (i, &b) in s.as_bytes().iter().enumerate() {
+    let bytes = s.as_bytes();
+    let first = bytes
+        .iter()
+        .position(|&b| matches!(b, b'>' | b'"' | b'\''))?;
+    if bytes[first] == b'>' {
+        return Some(first);
+    }
+    let mut quote: Option<u8> = Some(bytes[first]);
+    for (i, &b) in bytes.iter().enumerate().skip(first + 1) {
         match quote {
             Some(q) if b == q => quote = None,
             Some(_) => {}
@@ -409,7 +416,10 @@ fn find_math_close(text: &str, start: usize) -> Option<usize> {
 
 /// 解析 HTML 为块序列（畸形输入尽量降级，不 panic）。
 pub fn parse_blocks(text: &str) -> Vec<Block> {
-    let mut collector = Collector::default();
+    let mut collector = Collector {
+        blocks: Vec::with_capacity(text.len() / 256),
+        ..Default::default()
+    };
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut text_start = 0usize;

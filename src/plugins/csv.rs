@@ -175,6 +175,46 @@ fn push_row(
 /// csv 插件：一页一个表格块。
 pub struct CsvPlugin;
 
+fn assemble_rows(rows: Vec<Vec<String>>) -> Document {
+    let total_cap: usize = rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.len()).sum::<usize>() + r.len())
+        .sum();
+    let mut text = String::with_capacity(total_cap);
+    for (ri, r) in rows.iter().enumerate() {
+        if ri > 0 {
+            text.push('\n');
+        }
+        for (ci, c) in r.iter().enumerate() {
+            if ci > 0 {
+                text.push(',');
+            }
+            text.push_str(c);
+        }
+    }
+    let blocks = if rows.is_empty() {
+        vec![]
+    } else {
+        vec![Block {
+            kind: BlockKind::Table,
+            content: rows[0].join(" | "),
+            table: Some(TableData {
+                rows,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]
+    };
+    Document {
+        pages: vec![Page {
+            blocks,
+            text,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
 impl FormatPlugin for CsvPlugin {
     fn id(&self) -> &str {
         "csv"
@@ -194,43 +234,16 @@ impl FormatPlugin for CsvPlugin {
             .first()
             .and_then(|p| p.tables.first().cloned())
             .unwrap_or_default();
-        let total_cap: usize = rows
-            .iter()
-            .map(|r| r.iter().map(|c| c.len()).sum::<usize>() + r.len())
-            .sum();
-        let mut text = String::with_capacity(total_cap);
-        for (ri, r) in rows.iter().enumerate() {
-            if ri > 0 {
-                text.push('\n');
-            }
-            for (ci, c) in r.iter().enumerate() {
-                if ci > 0 {
-                    text.push(',');
-                }
-                text.push_str(c);
-            }
-        }
-        let blocks = if rows.is_empty() {
-            vec![]
-        } else {
-            vec![Block {
-                kind: BlockKind::Table,
-                content: rows[0].join(" | "),
-                table: Some(TableData {
-                    rows,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }]
-        };
-        Document {
-            pages: vec![Page {
-                blocks,
-                text,
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
+        assemble_rows(rows)
+    }
+    fn assemble_into(&self, mut raw: RawDoc) -> Document {
+        let rows: Vec<Vec<String>> = raw
+            .pages
+            .first_mut()
+            .and_then(|p| p.tables.first_mut())
+            .map(std::mem::take)
+            .unwrap_or_default();
+        assemble_rows(rows)
     }
 }
 

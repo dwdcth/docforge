@@ -128,31 +128,31 @@ fn parse_frontmatter_kv(meta_region: &str) -> std::collections::BTreeMap<String,
     kv
 }
 
-/// 顶层列表累积器：整列表一块，项以 `\n` 连接（对齐旧版逐 run 产出粒度）。
-struct ListAcc {
-    ordered: bool,
-    items: Vec<String>,
-    cur: String,
-}
-
 /// 表格累积器：rows[row][col] = 单元格文本。
 #[derive(Default)]
 struct TableAcc {
     rows: Vec<Vec<String>>,
     row: Vec<String>,
     cell: String,
+    prev_cols: usize,
 }
 
 /// pulldown-cmark 事件流 → 块序列的累积器。行内文本按「最内层开放结构」路由：
 /// 表格单元格 > 代码块 > 标题 > 列表项 > 引用 > 段落。
+/// 所有临时 String 均复用（仅 `.clear()`，不 `mem::take` 进输出），避免块级 `realloc` 级联。
 #[derive(Default)]
 struct Walker {
     blocks: Vec<Block>,
     para: String,
-    heading: Option<(u8, String)>,
-    code: Option<(Option<String>, String)>,
-    quote: Option<String>,
-    list: Option<ListAcc>,
+    /// heading / code / quote 共用的复用缓冲（顶层互斥，恒 `.clear()`）。
+    block_buf: String,
+    heading: Option<u8>,
+    code: Option<Option<String>>,
+    in_quote: bool,
+    /// 顶层列表复用状态（`list_ordered = Some(...)` 表示处于顶层列表内）。
+    list_ordered: Option<bool>,
+    list_out: String,
+    list_cur: String,
     table: Option<TableAcc>,
     /// 嵌套列表深度：>0 表示 List 处于外层列表 / 引用内（项拍平进当前语境）
     nest: usize,
@@ -168,9 +168,20 @@ impl Walker {
     fn top_level(&self) -> bool {
         self.heading.is_none()
             && self.code.is_none()
-            && self.quote.is_none()
-            && self.list.is_none()
+            && !self.in_quote
+            && self.list_ordered.is_none()
             && self.table.is_none()
+    }
+
+    fn flush_list_item(&mut self) {
+        let cur = self.list_cur.trim();
+        if !cur.is_empty() {
+            if !self.list_out.is_empty() {
+                self.list_out.push('\n');
+            }
+            self.list_out.push_str(cur);
+        }
+        self.list_cur.clear();
     }
 
     /// 行内文本路由到最内层开放结构。
@@ -179,14 +190,10 @@ impl Walker {
             alt.push_str(s);
         } else if let Some(t) = self.table.as_mut() {
             t.cell.push_str(s);
-        } else if let Some((_, buf)) = self.code.as_mut() {
-            buf.push_str(s);
-        } else if let Some((_, buf)) = self.heading.as_mut() {
-            buf.push_str(s);
-        } else if let Some(l) = self.list.as_mut() {
-            l.cur.push_str(s);
-        } else if let Some(q) = self.quote.as_mut() {
-            q.push_str(s);
+        } else if self.code.is_some() || self.heading.is_some() || self.in_quote {
+            self.block_buf.push_str(s);
+        } else if self.list_ordered.is_some() {
+            self.list_cur.push_str(s);
         } else {
             self.para.push_str(s);
         }
@@ -195,7 +202,7 @@ impl Walker {
     /// 换行并入：引用内保留行结构（旧行为是每行一块，合并成一块后以 `\n` 分行），
     /// 其余语境以空格并入（对齐旧版连续行合并语义）。
     fn break_inline(&mut self) {
-        if self.quote.is_some() {
+        if self.in_quote {
             self.sink("\n");
         } else {
             self.sink(" ");
@@ -218,24 +225,24 @@ impl Walker {
         match tag {
             Tag::Heading { level, .. } if self.top_level() => {
                 self.push_para();
-                self.heading = Some((level as u8, String::new()));
+                self.block_buf.clear();
+                self.heading = Some(level as u8);
             }
             Tag::Heading { .. } => {} // 引用 / 列表内标题拍平为文本
             Tag::Paragraph if self.top_level() => {} // 顶层段落：文本自由流入
             Tag::Paragraph => {
                 // 列表项 / 引用内的段落不切块；多段之间补分隔，避免粘连
-                if let Some(q) = self.quote.as_mut() {
-                    if !q.trim().is_empty() {
-                        q.push('\n');
+                if self.in_quote {
+                    if !self.block_buf.trim().is_empty() {
+                        self.block_buf.push('\n');
                     }
-                } else if let Some(l) = self.list.as_mut() {
-                    if !l.cur.trim().is_empty() {
-                        l.cur.push(' ');
-                    }
+                } else if self.list_ordered.is_some() && !self.list_cur.trim().is_empty() {
+                    self.list_cur.push(' ');
                 }
             }
             Tag::CodeBlock(kind) if self.top_level() => {
                 self.push_para();
+                self.block_buf.clear();
                 let lang = match kind {
                     CodeBlockKind::Fenced(info) => {
                         let info = info.trim();
@@ -243,35 +250,30 @@ impl Walker {
                     }
                     CodeBlockKind::Indented => None,
                 };
-                self.code = Some((lang, String::new()));
+                self.code = Some(lang);
             }
             Tag::CodeBlock(_) => {} // 嵌套代码块拍平为文本
             Tag::List(start) => {
-                if self.list.is_some() || !self.top_level() {
+                if self.list_ordered.is_some() || !self.top_level() {
                     // 嵌套列表：IR 无嵌套语义，保守拍平为当前语境的同层项
                     self.nest += 1;
                 } else {
                     self.push_para();
-                    self.list = Some(ListAcc {
-                        ordered: start.is_some(),
-                        items: Vec::new(),
-                        cur: String::new(),
-                    });
+                    self.list_ordered = Some(start.is_some());
+                    self.list_out.clear();
+                    self.list_cur.clear();
                 }
             }
             Tag::Item => {
                 // 上一项收口、开新项（列表不在顶层语境时无 acc，文本直接流入）
-                if let Some(l) = self.list.as_mut() {
-                    let cur = std::mem::take(&mut l.cur);
-                    let cur = cur.trim();
-                    if !cur.is_empty() {
-                        l.items.push(cur.to_string());
-                    }
+                if self.list_ordered.is_some() {
+                    self.flush_list_item();
                 }
             }
             Tag::BlockQuote(_) if self.top_level() => {
                 self.push_para();
-                self.quote = Some(String::new());
+                self.block_buf.clear();
+                self.in_quote = true;
             }
             Tag::BlockQuote(_) => {} // 嵌套引用拍平
             Tag::Table(_) if self.top_level() => {
@@ -305,8 +307,8 @@ impl Walker {
     fn end_tag(&mut self, end: TagEnd) {
         match end {
             TagEnd::Heading(_) => {
-                if let Some((level, buf)) = self.heading.take() {
-                    let content = buf.trim();
+                if let Some(level) = self.heading.take() {
+                    let content = self.block_buf.trim();
                     if !content.is_empty() {
                         self.blocks.push(Block {
                             kind: BlockKind::Heading,
@@ -315,23 +317,26 @@ impl Walker {
                             ..Default::default()
                         });
                     }
+                    self.block_buf.clear();
                 }
             }
             TagEnd::Paragraph if self.top_level() => self.push_para(),
             TagEnd::CodeBlock => {
-                if let Some((lang, buf)) = self.code.take() {
-                    // 结尾换行不进 content（对齐旧版 buf.join("\n") 的口径）
+                if let Some(lang) = self.code.take() {
+                    let content = self.block_buf.trim_end_matches('\n').to_string();
                     self.blocks.push(Block {
                         kind: BlockKind::Code,
-                        content: buf.trim_end_matches('\n').to_string(),
+                        content,
                         lang,
                         ..Default::default()
                     });
+                    self.block_buf.clear();
                 }
             }
             TagEnd::BlockQuote(_) => {
-                if let Some(q) = self.quote.take() {
-                    let content = q.trim();
+                if self.in_quote {
+                    self.in_quote = false;
+                    let content = self.block_buf.trim();
                     if !content.is_empty() {
                         self.blocks.push(Block {
                             kind: BlockKind::Quote,
@@ -339,43 +344,39 @@ impl Walker {
                             ..Default::default()
                         });
                     }
+                    self.block_buf.clear();
                 }
             }
             TagEnd::List(_) => {
                 if self.nest > 0 {
                     self.nest -= 1;
-                } else if let Some(mut l) = self.list.take() {
-                    let cur = l.cur.trim();
-                    if !cur.is_empty() {
-                        l.items.push(cur.to_string());
-                    }
-                    if !l.items.is_empty() {
+                } else if let Some(ordered) = self.list_ordered.take() {
+                    self.flush_list_item();
+                    if !self.list_out.is_empty() {
                         self.blocks.push(Block {
                             kind: BlockKind::List,
-                            content: l.items.join("\n"),
-                            ordered: Some(l.ordered),
+                            content: self.list_out.clone(),
+                            ordered: Some(ordered),
                             ..Default::default()
                         });
                     }
+                    self.list_out.clear();
                 }
             }
-            TagEnd::TableHead => {
+            TagEnd::TableHead | TagEnd::TableRow => {
                 // 表头单元格不经 TableRow 包装（0.13 事件流形态），行末在此收口
                 if let Some(t) = self.table.as_mut() {
-                    let row = std::mem::take(&mut t.row);
-                    t.rows.push(row);
-                }
-            }
-            TagEnd::TableRow => {
-                if let Some(t) = self.table.as_mut() {
-                    let row = std::mem::take(&mut t.row);
+                    if t.row.len() > t.prev_cols {
+                        t.prev_cols = t.row.len();
+                    }
+                    let row = std::mem::replace(&mut t.row, Vec::with_capacity(t.prev_cols));
                     t.rows.push(row);
                 }
             }
             TagEnd::TableCell => {
                 if let Some(t) = self.table.as_mut() {
-                    let cell = std::mem::take(&mut t.cell);
-                    t.row.push(cell.trim().to_string());
+                    t.row.push(t.cell.trim().to_string());
+                    t.cell.clear();
                 }
             }
             TagEnd::Table => {
@@ -440,21 +441,45 @@ impl Walker {
     }
 }
 
-/// 解析 Markdown 文本为块序列（frontmatter 在此统一剥离，正文块不含 `---`
-/// 元数据区；剥出物的键值不经此函数——`MarkdownPlugin::enrich_meta` 从原文
-/// 另行定位解析，写入 `DocMeta.extra`）。
-pub fn parse(text: &str) -> Vec<Block> {
-    let body = strip_frontmatter(text);
+fn parse_body(body: &str) -> Vec<Block> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
-    let mut walker = Walker::default();
+    let mut walker = Walker {
+        blocks: Vec::with_capacity(body.len() / 256),
+        ..Default::default()
+    };
     for event in Parser::new_ext(body, options) {
         walker.on_event(event);
     }
     walker.push_para(); // 收尾段落（无 End(Paragraph) 兜底的场景）
     walker.blocks
+}
+
+fn apply_frontmatter_meta(meta_region: &str, doc: &mut Document) {
+    let kv = parse_frontmatter_kv(meta_region);
+    if let Some(title) = kv.get("title").map(String::as_str).filter(|s| !s.is_empty()) {
+        doc.meta.extra.insert("md.title".to_string(), title.to_string());
+    }
+    if let Some(authors) = kv.get("authors").map(String::as_str) {
+        let joined = authors_joined(authors);
+        if !joined.is_empty() {
+            doc.meta.extra.insert("md.authors".to_string(), joined);
+        }
+    }
+    if let Some(lang) = kv.get("language").map(String::as_str).filter(|s| !s.is_empty()) {
+        doc.meta
+            .extra
+            .insert("md.language".to_string(), lang.to_string());
+    }
+}
+
+/// 解析 Markdown 文本为块序列（frontmatter 在此统一剥离，正文块不含 `---`
+/// 元数据区；剥出物的键值不经此函数——`MarkdownPlugin::enrich_meta` 从原文
+/// 另行定位解析，写入 `DocMeta.extra`）。
+pub fn parse(text: &str) -> Vec<Block> {
+    parse_body(strip_frontmatter(text))
 }
 
 /// md 插件：原文交给 [`parse`]，整页一组块；页文本为剥离 frontmatter 后的正文。
@@ -483,11 +508,44 @@ impl FormatPlugin for MarkdownPlugin {
         let body = strip_frontmatter(text);
         Document {
             pages: vec![Page {
-                blocks: parse(body),
+                blocks: parse_body(body),
                 text: body.to_string(),
                 ..Default::default()
             }],
             ..Default::default()
+        }
+    }
+
+    fn assemble_into(&self, mut raw: RawDoc) -> Document {
+        let text = raw
+            .pages
+            .first_mut()
+            .and_then(|p| p.items.first_mut())
+            .map(|i| std::mem::take(&mut i.text))
+            .unwrap_or_default();
+        if let Some((meta_region, body_start)) = frontmatter_span(&text) {
+            let body = &text[body_start..];
+            let blocks = parse_body(body);
+            let mut d = Document {
+                pages: vec![Page {
+                    blocks,
+                    text: body.to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            apply_frontmatter_meta(meta_region, &mut d);
+            d
+        } else {
+            let blocks = parse_body(&text);
+            Document {
+                pages: vec![Page {
+                    blocks,
+                    text,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
         }
     }
 
@@ -507,21 +565,7 @@ impl FormatPlugin for MarkdownPlugin {
         let Some((meta_region, _)) = frontmatter_span(text) else {
             return;
         };
-        let kv = parse_frontmatter_kv(meta_region);
-        if let Some(title) = kv.get("title").map(String::as_str).filter(|s| !s.is_empty()) {
-            doc.meta.extra.insert("md.title".to_string(), title.to_string());
-        }
-        if let Some(authors) = kv.get("authors").map(String::as_str) {
-            let joined = authors_joined(authors);
-            if !joined.is_empty() {
-                doc.meta.extra.insert("md.authors".to_string(), joined);
-            }
-        }
-        if let Some(lang) = kv.get("language").map(String::as_str).filter(|s| !s.is_empty()) {
-            doc.meta
-                .extra
-                .insert("md.language".to_string(), lang.to_string());
-        }
+        apply_frontmatter_meta(meta_region, doc);
     }
 }
 

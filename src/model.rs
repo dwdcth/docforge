@@ -269,21 +269,65 @@ impl Document {
 
 /// 渲染块序列为页文本（表格展开全部行，逗号分列——与 Python `blocks_to_text` 一致）。
 pub fn blocks_to_text(blocks: &[Block], sep: &str) -> String {
-    let parts: Vec<String> = blocks
-        .iter()
-        .filter_map(|b| match b.kind {
-            BlockKind::Table => b.table.as_ref().map(|t| {
-                t.rows
-                    .iter()
-                    .map(|r| r.join(","))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }),
-            _ if !b.content.is_empty() => Some(b.content.clone()),
-            _ => None,
-        })
-        .collect();
-    parts.join(sep)
+    let mut cap = 0usize;
+    let mut count = 0usize;
+    for b in blocks {
+        match b.kind {
+            BlockKind::Table => {
+                if let Some(t) = b.table.as_ref() {
+                    count += 1;
+                    for r in &t.rows {
+                        for c in r {
+                            cap += c.len() + 1;
+                        }
+                        cap += 1;
+                    }
+                }
+            }
+            _ if !b.content.is_empty() => {
+                count += 1;
+                cap += b.content.len();
+            }
+            _ => {}
+        }
+    }
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(cap + count.saturating_sub(1) * sep.len());
+    let mut first = true;
+    for b in blocks {
+        match b.kind {
+            BlockKind::Table => {
+                if let Some(t) = b.table.as_ref() {
+                    if !first {
+                        out.push_str(sep);
+                    }
+                    first = false;
+                    for (ri, r) in t.rows.iter().enumerate() {
+                        if ri > 0 {
+                            out.push('\n');
+                        }
+                        for (ci, c) in r.iter().enumerate() {
+                            if ci > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(c);
+                        }
+                    }
+                }
+            }
+            _ if !b.content.is_empty() => {
+                if !first {
+                    out.push_str(sep);
+                }
+                first = false;
+                out.push_str(&b.content);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]

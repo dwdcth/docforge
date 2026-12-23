@@ -228,15 +228,15 @@ pub fn parse_streaming(
     sink: &mut dyn FnMut(Page) -> bool,
 ) -> Result<DocMeta> {
     let mut producer = PageProducer::new(path, opts)?;
-    let mut ghosts: Vec<Page> = Vec::new();
+    let mut stats = crate::engine::StreamingStats::default();
     for p in 1..=producer.page_count {
         if producer.is_canceled() {
             break; // 流式：取消后余页不产不投（占位页无消费方）
         }
         let raw_page = producer.produce_page(p)?;
-        // 单页组装（行块透传 / 图片搬运与批式完全一致）→ 统计幽灵 → 投递
+        // 单页组装（零克隆 move）→ 流式统计累加 → 投递
         let page = assemble_single(raw_page);
-        ghosts.push(crate::engine::ghost_page(&page));
+        stats.record(&page);
         if !sink(page) {
             producer.cancel_at(p);
             break;
@@ -249,17 +249,53 @@ pub fn parse_streaming(
     producer.push_abort_warning();
 
     let mut meta = DocMeta { file_type: "pdf".to_string(), ..Default::default() };
+    stats.apply_to(&mut meta);
     if let Some(w) = producer.warnings.pop() {
         meta.extra.insert("warnings".to_string(), w);
     }
-    Ok(Document { meta, pages: ghosts }.finalize().meta)
+    Ok(meta)
 }
 
-/// 单页组装（PdfPlugin::assemble 的单页切片）：流式逐页 RawPage → Page，
-/// 行块透传 / OCR 语义 / 图片搬运语义与批式完全一致。
+/// 单页组装（消费版）：流式逐页 RawPage → Page，零克隆搬运。
 fn assemble_single(rp: RawPage) -> Page {
-    let mut doc = PdfPlugin.assemble(&RawDoc { pages: vec![rp], ..Default::default() });
-    doc.pages.pop().expect("单页组装必出一页")
+    assemble_raw_page_owned(rp)
+}
+
+fn assemble_raw_page_owned(rp: RawPage) -> Page {
+    let blocks: Vec<Block> = rp
+        .items
+        .into_iter()
+        .filter(|i| !i.text.trim().is_empty())
+        .map(|i| Block {
+            kind: BlockKind::Paragraph,
+            content: i.text,
+            bbox: i.bbox,
+            quad: i.quad,
+            confidence: i.confidence,
+            source: i.source,
+            meta: i.meta,
+            ..Default::default()
+        })
+        .collect();
+    let text = blocks_to_text(&blocks, "\n");
+    let images: Vec<crate::model::Image> = rp
+        .images
+        .into_iter()
+        .map(|im| crate::model::Image {
+            data: im.data,
+            bbox: im.bbox,
+            ocr_text: im.ocr_text,
+            ..Default::default()
+        })
+        .collect();
+    Page {
+        name: rp.name,
+        blocks,
+        text,
+        images,
+        coord_units: rp.coord_units,
+        ..Default::default()
+    }
 }
 
 /// 一次区间渲染的在途产物（`pdftoppm -f F -l L` 一次出全区间，区间内逐页
@@ -1036,6 +1072,11 @@ impl FormatPlugin for PdfPlugin {
                 }
             })
             .collect();
+        Document { pages, ..Default::default() }
+    }
+
+    fn assemble_into(&self, raw: RawDoc) -> Document {
+        let pages = raw.pages.into_iter().map(assemble_raw_page_owned).collect();
         Document { pages, ..Default::default() }
     }
 }

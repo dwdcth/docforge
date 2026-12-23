@@ -75,6 +75,7 @@ use super::{
     Edit,
     EntryPayload,
     escape_xml_text,
+    escape_xml_text_into,
     open_zip,
     pair_map,
     rewrite_zip,
@@ -338,10 +339,12 @@ fn plan_epub_edits(
                     match strategy {
                         BiStrategy::BilingualInline => {
                             // 格内容终点（闭标签前）插 <br class="docforge-tr"/> + 译文
-                            edits[doc_i].push(Edit::Insert(
-                                cell.end,
-                                format!("<br class=\"{TR_CLASS}\"/>{}", escape_xml_text(tr)),
-                            ));
+                            let mut s = String::with_capacity(TR_CLASS.len() + tr.len() + 20);
+                            s.push_str("<br class=\"");
+                            s.push_str(TR_CLASS);
+                            s.push_str("\"/>");
+                            escape_xml_text_into(tr, &mut s);
+                            edits[doc_i].push(Edit::Insert(cell.end, s));
                         }
                         BiStrategy::TranslationOnly => {
                             // 格内首文本节点换译文、其余清空（与段落同款）
@@ -414,10 +417,13 @@ fn plan_epub_edits(
                     if let Some(bc) = body_closes[doc_i] {
                         pos = pos.min(bc);
                     }
-                    edits[doc_i].push(Edit::Insert(
-                        pos,
-                        format!("<p class=\"{TR_CLASS}\">{}</p>", escape_xml_text(tr)),
-                    ));
+                    let mut s = String::with_capacity(TR_CLASS.len() + tr.len() + 20);
+                    s.push_str("<p class=\"");
+                    s.push_str(TR_CLASS);
+                    s.push_str("\">");
+                    escape_xml_text_into(tr, &mut s);
+                    s.push_str("</p>");
+                    edits[doc_i].push(Edit::Insert(pos, s));
                 }
                 BiStrategy::TranslationOnly => {
                     // 首个贡献块的首文本节点换译文；其余可翻译块的文本节点清空。
@@ -483,7 +489,9 @@ fn plan_epub_edits(
             let doc_i = parts.len() - 1;
             let mut appendix = String::from("<h2>译文</h2>");
             for tr in matched {
-                appendix.push_str(&format!("<p>{}</p>", escape_xml_text(tr)));
+                appendix.push_str("<p>");
+                escape_xml_text_into(tr, &mut appendix);
+                appendix.push_str("</p>");
             }
             let pos = body_closes[doc_i].unwrap_or(parts[doc_i].xhtml.len());
             edits[doc_i].push(Edit::Insert(pos, appendix));

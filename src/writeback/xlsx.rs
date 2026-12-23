@@ -75,7 +75,7 @@ use crate::emit::BiStrategy;
 use crate::error::{DocError, Result};
 use crate::plugin::FormatPlugin as _;
 
-use super::{Edit, EntryPayload, escape_xml_text, pair_map, write_entry_payload};
+use super::{Edit, EntryPayload, escape_xml_text, escape_xml_text_into, pair_map, write_entry_payload};
 
 /// 数值/日期/布尔/错误格的跳过原因（可写判据与文本守卫归因共用同一文案）：
 /// 这类格写入会把数值格变文本格（对齐 / 公式 / SUM 语义全变），宁漏勿错。
@@ -97,7 +97,7 @@ pub fn writeback_xlsx(
     // 单遍解析：复用 workbook/rels/content-types/SST/各 sheet XML 与条目名列表，
     // 免二次开包与二次读取/解压全部 sheet XML。
     let wb = XlsxRawBackend::default().parse_for_writeback(in_path)?;
-    let doc = OfficePlugin::default().assemble(&wb.raw);
+    let doc = OfficePlugin::default().assemble_into(wb.raw);
     let units = crate::emit::to_translation_units(&doc);
     let map = pair_map(pairs);
     let mut report = crate::writeback::WritebackReport::default();
@@ -130,15 +130,15 @@ pub fn writeback_xlsx(
                     report.skip(units[*k].id.clone(), TYPE_GUARD_SKIP);
                     continue;
                 }
-                let text = if inline {
-                    format!("{}\n{}", units[*k].text.trim(), tr)
+                let cell_xml = if inline {
+                    inline_str_cell_pair(slot, units[*k].text.trim(), tr)
                 } else {
-                    tr.clone()
+                    inline_str_cell(slot, tr)
                 };
                 by_sheet
                     .entry(slot.sheet)
                     .or_default()
-                    .push(Edit::Replace(slot.span.0, slot.span.1, inline_str_cell(slot, &text)));
+                    .push(Edit::Replace(slot.span.0, slot.span.1, cell_xml));
                 report.written += 1;
             }
             // sheet 产出 = 原串 + 编辑序列（Spans 流式直写）——第二份 sheet
@@ -164,7 +164,7 @@ pub fn writeback_xlsx(
                     (
                         sheet_cell_ref(name, &slot.a1),
                         units[*k].text.trim().to_string(),
-                        tr.clone(),
+                        (*tr).to_string(),
                     )
                 })
                 .collect();
@@ -233,7 +233,7 @@ fn scan_sheet_slots(xml: &str, sheet: usize, sst: &SharedStrings) -> Result<Vec<
     let mut reader = Reader::from_str(xml);
     // 不裁剪文本：各分支收尾时自行 trim（与解析侧一致，实体两侧空格需保留）
     let mut buf = Vec::new();
-    let mut slots: Vec<CellSlot> = Vec::new();
+    let mut slots: Vec<CellSlot> = Vec::with_capacity(xml.len() / 256);
     let mut row_cells: Vec<RawCell> = Vec::new();
     // 行号：优先 `<row r="N">`，缺 `r` 时按出现顺序补位。空行不产出格位，
     // 但序号必须继续走（合并区 / 稀疏行的行位语义靠它）
@@ -338,8 +338,11 @@ fn scan_sheet_slots(xml: &str, sheet: usize, sst: &SharedStrings) -> Result<Vec<
             Ok(Event::Text(ref e)) => {
                 if in_v || in_is_t {
                     if let Some(acc) = cell.as_mut() {
-                        // quick-xml 0.42：Text 已解码，实体需显式 unescape
-                        if let Ok(t) = quick_xml::escape::unescape(&e.xml10_content()) {
+                        // quick-xml 0.42：无 `&` 时直接追加解码后内容，跳过 unescape 扫描。
+                        let content = e.xml10_content();
+                        if !content.as_bytes().contains(&b'&') {
+                            acc.value.push_str(&content);
+                        } else if let Ok(t) = quick_xml::escape::unescape(&content) {
                             acc.value.push_str(&t);
                         }
                     }
@@ -462,12 +465,12 @@ impl SharedStrings {
 /// 格位 × 翻译单元按序配对（文本一致性守卫 + ①→④ 源校验）+ 译文查找。
 /// 返回 (slot 下标, 译文) 列表，文档序；守卫 / 校验失败**且有译文**的单元
 /// 记入 `report.skipped`（无译文是正常未翻译，不是跳过）。
-fn matched_translations(
+fn matched_translations<'a>(
     slots: &[CellSlot],
     units: &[crate::emit::TranslationUnit],
-    map: &HashMap<&str, (&str, Option<&str>)>,
+    map: &HashMap<&str, (&'a str, Option<&str>)>,
     report: &mut crate::writeback::WritebackReport,
-) -> Vec<(usize, String)> {
+) -> Vec<(usize, &'a str)> {
     let mut out = Vec::new();
     let n = slots.len().min(units.len());
     for k in 0..n {
@@ -498,7 +501,7 @@ fn matched_translations(
                 continue;
             }
         }
-        out.push((k, tr.to_string()));
+        out.push((k, tr));
     }
     out
 }
@@ -514,11 +517,39 @@ fn has_translation(map: &HashMap<&str, (&str, Option<&str>)>, id: &str) -> bool 
 /// 该 `<c>`，同串多引用的其他格与 sharedStrings.xml 均不受扰（见模块头
 /// 「为什么写 inlineStr」）。
 fn inline_str_cell(slot: &CellSlot, text: &str) -> String {
-    let mut attrs = format!(r#" r="{}""#, slot.a1);
+    let s_extra = slot.s_attr.as_ref().map_or(0, |s| s.len() + 5);
+    let mut out = String::with_capacity(slot.a1.len() + s_extra + text.len() + 48);
+    out.push_str(r#"<c r=""#);
+    out.push_str(&slot.a1);
+    out.push('"');
     if let Some(s) = &slot.s_attr {
-        attrs.push_str(&format!(r#" s="{s}""#));
+        out.push_str(r#" s=""#);
+        out.push_str(s);
+        out.push('"');
     }
-    format!(r#"<c{attrs} t="inlineStr"><is><t>{}</t></is></c>"#, escape_xml_text(text))
+    out.push_str(r#" t="inlineStr"><is><t>"#);
+    escape_xml_text_into(text, &mut out);
+    out.push_str("</t></is></c>");
+    out
+}
+
+fn inline_str_cell_pair(slot: &CellSlot, orig: &str, tr: &str) -> String {
+    let s_extra = slot.s_attr.as_ref().map_or(0, |s| s.len() + 5);
+    let mut out = String::with_capacity(slot.a1.len() + s_extra + orig.len() + tr.len() + 50);
+    out.push_str(r#"<c r=""#);
+    out.push_str(&slot.a1);
+    out.push('"');
+    if let Some(s) = &slot.s_attr {
+        out.push_str(r#" s=""#);
+        out.push_str(s);
+        out.push('"');
+    }
+    out.push_str(r#" t="inlineStr"><is><t>"#);
+    escape_xml_text_into(orig, &mut out);
+    out.push('\n');
+    escape_xml_text_into(tr, &mut out);
+    out.push_str("</t></is></c>");
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1516,7 +1547,7 @@ mod tests {
         // 反例：文本一致时照常命中（配对层不产 written——计数在改写分支）
         let mut report2 = crate::writeback::WritebackReport::default();
         let got = matched_translations(&slots, &[unit("pS1-b0-r0c0", "格文本")], &map, &mut report2);
-        assert_eq!(got, vec![(0, "格译文".to_string())]);
+        assert_eq!(got, vec![(0, "格译文")]);
         assert_eq!(report2.written, 0);
         assert!(report2.skipped.is_empty());
     }

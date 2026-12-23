@@ -126,7 +126,7 @@ use crate::error::{DocError, Result};
 use crate::model::SourceToken;
 use crate::plugin::FormatPlugin;
 
-use super::{escape_xml_text, Edit, EntryPayload, pair_map, rewrite_zip, WritebackReport};
+use super::{escape_xml_text, escape_xml_text_into, Edit, EntryPayload, pair_map, rewrite_zip, WritebackReport};
 
 /// docx 双语回写：见模块级文档。`pairs` 的 id 与
 /// [`crate::emit::to_translation_units`] 同口径（块 `p{页}-b{块序}`、表格格
@@ -150,7 +150,7 @@ pub fn writeback_docx(
     let (raw, sidecar, xml) = DocxRawBackend::default()
         .with_structure_mode(StructureMode::Semantic)
         .parse_with_spans(in_path)?;
-    let doc = OfficePlugin::default().assemble(&raw);
+    let doc = OfficePlugin::default().assemble_into(raw);
     let units = crate::emit::to_translation_units(&doc);
     let map = pair_map(pairs);
 
@@ -214,7 +214,7 @@ pub fn writeback_docx_alternating(
     let (raw, sidecar, xml) = DocxRawBackend::default()
         .with_structure_mode(StructureMode::Semantic)
         .parse_with_spans(in_path)?;
-    let doc = OfficePlugin::default().assemble(&raw);
+    let doc = OfficePlugin::default().assemble_into(raw);
     let units = crate::emit::to_translation_units(&doc);
     let map = pair_map(pairs);
 
@@ -249,23 +249,19 @@ pub fn writeback_docx_alternating(
 
 /// 一个「可翻译段落位」：`<w:p>` 的字节 span + 与解析侧同口径的文本 + 原段 pPr。
 #[derive(Debug, Clone)]
-struct ParaSlot {
+struct ParaSlot<'a> {
     /// `</w:p>` 结束字节偏移（不含其后内容；BilingualInline 插位）。
     end: usize,
-    /// 与解析侧 `extract_para` 同口径的段落文本（未 trim；判定用 trim）。
-    text: String,
-    /// 原段 `<w:pPr ...>...</w:pPr>` 原文（无则 None）——BilingualInline 复制样式用。
-    ppr: Option<String>,
-    /// 段内 `w:t` 文本内容的字节 span（Text/GeneralRef/CData 事件级），
-    /// TranslationOnly 保真路径用：首段换译文、其余清空。
-    text_spans: Vec<(usize, usize)>,
-    /// 段内各 `w:t` 完整元素字节区间——快路径漂移守卫：净荷替换区间必须
-    /// 包住全部 `w:t`，不满足（槽位与文件漂移的防御）落保真路径。
-    wt_spans: Vec<(usize, usize)>,
-    /// 主导 run 直属 rPr 原文切片（已从原 XML 取字节；None = 主导 run 无
-    /// rPr / 无候选 → 译文 run 不带 rPr）。快路径干净 run 与 BilingualInline
-    /// 正文译段的样式来源。
-    dominant_rpr: Option<String>,
+    /// 与解析侧 `extract_para` 同口径的段落文本（借用自 `DocxSlotSidecar`，零克隆）。
+    text: &'a str,
+    /// 原段 `<w:pPr ...>...</w:pPr>` 原文切片（借用自 `xml`）。
+    ppr: Option<&'a str>,
+    /// 段内 `w:t` 文本内容的字节 span（借用自 `DocxSlotSidecar`）。
+    text_spans: &'a [(usize, usize)],
+    /// 段内各 `w:t` 完整元素字节区间（借用自 `DocxSlotSidecar`）。
+    wt_spans: &'a [(usize, usize)],
+    /// 主导 run 直属 rPr 原文切片（借用自 `xml`）。
+    dominant_rpr: Option<&'a str>,
     /// 段内含非文本内联物件（解析侧判据）→ TranslationOnly 保真路径。
     has_non_text_inline: bool,
     /// 段净荷区间（pPr 之后到 `</w:p>` 起符）——快路径整段替换区间。
@@ -274,29 +270,28 @@ struct ParaSlot {
 
 /// 一个「表格格位」：`<w:tc>` 的格文本与格内直接子级 `w:p` 段位。
 #[derive(Debug, Clone)]
-struct CellSlot {
-    /// 格文本——解析侧 `extract_table_rows` 单格累积同口径：直接子级 `w:p`
-    /// 的非空段（trim）按文档序 join `\n`，嵌套表展平串同位并入；整体 trim。
-    text: String,
+struct CellSlot<'a> {
+    /// 格文本（借用自 `DocxSlotSidecar`，零克隆）。
+    text: &'a str,
     /// 格内直接子级 `w:p` 段位（文档序；嵌套表内的段落不在其中）。
-    paras: Vec<ParaSlot>,
+    paras: Vec<ParaSlot<'a>>,
     /// 格内含嵌套 `w:tbl`。v1 不写此类格（见模块头），格位照常占位保对齐。
     has_nested_table: bool,
 }
 
 /// 一个「可翻译位」：正文段落位或表格格位，按文档序与单元流一一配对。
 #[derive(Debug, Clone)]
-enum Slot {
-    Para(ParaSlot),
-    Cell(CellSlot),
+enum Slot<'a> {
+    Para(ParaSlot<'a>),
+    Cell(CellSlot<'a>),
 }
 
-impl Slot {
+impl<'a> Slot<'a> {
     /// 位文本（文本一致性守卫用；格位 = 格文本，段落位 = 段落文本）。
     fn text(&self) -> &str {
         match self {
-            Slot::Para(p) => &p.text,
-            Slot::Cell(c) => &c.text,
+            Slot::Para(p) => p.text,
+            Slot::Cell(c) => c.text,
         }
     }
 }
@@ -306,20 +301,12 @@ fn bpos<R: std::io::BufRead>(reader: &Reader<R>) -> usize {
     reader.buffer_position() as usize
 }
 
-/// 由单元流 + 解析侧旁路槽位表解析出可翻译位序列（影子割接：替代原独立
-/// 二次扫描器 `scan_slots`，信息结构与其逐字段等价）。按 `unit.source_token`
-/// 逐单元寻址槽位区间：段落类单元信物 = 所在块信物（单槽）；格单元信物 =
-/// 块信物按候选格拆分的单槽（发号序 = 单元展开序，见 emit 侧）。
-///
-/// 无信物（非 docx 产物 / 快路径行块）或信物越界 / 非单槽（防漂移防御）的
-/// 单元落「空位」：无 span、空文本——文本守卫必不相等，对应译文保守跳过
-/// （宁漏勿错；debug 下发号↔展开两侧的 debug_assert 会先一步报警）。
-/// 旧扫描的 `body_close` 副产品不在此（见 [`docx_body_close`]）。
-fn slots_from_sidecar(
+/// 由单元流 + 解析侧旁路槽位表解析出可翻译位序列（零克隆借用 `sidecar` 与 `xml`）。
+fn slots_from_sidecar<'a>(
     units: &[crate::emit::TranslationUnit],
-    sidecar: &DocxSlotSidecar,
-    xml: &str,
-) -> Vec<Slot> {
+    sidecar: &'a DocxSlotSidecar,
+    xml: &'a str,
+) -> Vec<Slot<'a>> {
     units
         .iter()
         .map(|unit| {
@@ -348,42 +335,39 @@ fn single_slot(sidecar: &DocxSlotSidecar, token: SourceToken) -> Option<&DocxSlo
     sidecar.slots.get(token.first_slot as usize)
 }
 
-/// 旁路槽位 → 回写位：pPr 由 span 从原 XML 取原文（越界防御取 None）。
-fn materialize_slot(slot: &DocxSlot, xml: &str) -> Slot {
+/// 旁路槽位 → 回写位：零克隆借用 `sidecar` 字段与 `xml` 切片。
+fn materialize_slot<'a>(slot: &'a DocxSlot, xml: &'a str) -> Slot<'a> {
     match slot {
         DocxSlot::Para(p) => Slot::Para(materialize_para(p, xml)),
         DocxSlot::Cell(c) => Slot::Cell(CellSlot {
-            text: c.text.clone(),
+            text: &c.text,
             paras: c.paras.iter().map(|p| materialize_para(p, xml)).collect(),
             has_nested_table: c.has_nested_table,
         }),
     }
 }
 
-fn materialize_para(p: &crate::backends::office::docx::DocxParaSlot, xml: &str) -> ParaSlot {
+fn materialize_para<'a>(p: &'a crate::backends::office::docx::DocxParaSlot, xml: &'a str) -> ParaSlot<'a> {
     ParaSlot {
         end: p.end,
-        text: p.text.clone(),
-        ppr: p.ppr.and_then(|(s, e)| xml.get(s..e).map(str::to_string)),
-        text_spans: p.text_spans.clone(),
-        wt_spans: p.wt_spans.clone(),
-        // 主导 rPr 原字节切片（越界防御取 None = 不带切片，宁缺勿错）
-        dominant_rpr: p
-            .dominant_rpr_span
-            .and_then(|(s, e)| xml.get(s..e).map(str::to_string)),
+        text: &p.text,
+        ppr: p.ppr.and_then(|(s, e)| xml.get(s..e)),
+        text_spans: &p.text_spans,
+        wt_spans: &p.wt_spans,
+        dominant_rpr: p.dominant_rpr_span.and_then(|(s, e)| xml.get(s..e)),
         has_non_text_inline: p.has_non_text_inline,
         inner_content: p.inner_content,
     }
 }
 
 /// 无信物 / 越界单元的落空位：无 span、空文本——守卫必不相等（保守跳过）。
-fn empty_para_slot() -> Slot {
+fn empty_para_slot<'a>() -> Slot<'a> {
     Slot::Para(ParaSlot {
         end: 0,
-        text: String::new(),
+        text: "",
         ppr: None,
-        text_spans: Vec::new(),
-        wt_spans: Vec::new(),
+        text_spans: &[],
+        wt_spans: &[],
         dominant_rpr: None,
         has_non_text_inline: false,
         inner_content: (0, 0),
@@ -421,12 +405,12 @@ fn consume_subtree<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<usize>
 /// OriginalPlusAppendix 由调用方过滤只留段落位（表格不进附录）。
 /// 守卫/源校验失败与结构漂移（单元多于位）记入 `report`——只收**有译文**
 /// 者（无译文是正常未翻译，不是跳过，见 [`WritebackReport`]）。
-fn matched_translations(
-    slots: &[Slot],
+fn matched_translations<'a>(
+    slots: &[Slot<'_>],
     units: &[crate::emit::TranslationUnit],
-    map: &HashMap<&str, (&str, Option<&str>)>,
+    map: &HashMap<&str, (&'a str, Option<&str>)>,
     report: &mut WritebackReport,
-) -> Vec<(usize, String)> {
+) -> Vec<(usize, &'a str)> {
     let mut out = Vec::new();
     let n = slots.len().min(units.len());
     for k in 0..n {
@@ -452,7 +436,7 @@ fn matched_translations(
                 continue;
             }
         }
-        out.push((k, tr.to_string()));
+        out.push((k, tr));
     }
     // 结构漂移兜底（sdt 深度 quirk 等上游特性）：单元多于位 → 尾部单元无位
     // 可写，有译文的记跳过（能对到单元 id 的记 id）
@@ -482,7 +466,7 @@ fn matched_translations(
 /// 回写金测否决过的同款缺陷，见模块头「节保真」）。格位分支不剥：节符不落
 /// 表格内（`BodyBlock.has_sectpr` 同款口径）。
 fn apply_inline(
-    slots: &[Slot],
+    slots: &[Slot<'_>],
     units: &[crate::emit::TranslationUnit],
     map: &HashMap<&str, (&str, Option<&str>)>,
     report: &mut WritebackReport,
@@ -492,27 +476,20 @@ fn apply_inline(
     for (k, tr) in matched {
         match &slots[k] {
             Slot::Para(p) => {
-                // pPr verbatim 克隆，唯一例外：剔除节符——原段是节尾段时复
-                // 制节符 = 译文段自带换页边界，双语段间多一页空白（见
-                // strip_sectpr 与函数文档）。格位分支不剥：节符不落表格内。
-                let ppr = strip_sectpr(p.ppr.as_deref().unwrap_or_default());
-                // 正文译段 run 切主导 rPr 原字节切片（口径变化见模块头）：
-                // 译文沿用原文主导样式；主导 run 无 rPr（None）→ 不带切片，
-                // 与旧行为字节一致。切片是原文档自身字节，合法可嵌回。
-                let rpr = p.dominant_rpr.as_deref().unwrap_or_default();
-                edits.push(Edit::Insert(
-                    p.end,
-                    format!(
-                        "<w:p>{ppr}<w:r>{rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-                        escape_xml_text(&tr)
-                    ),
-                ));
+                let ppr = strip_sectpr(p.ppr.unwrap_or_default());
+                let rpr = p.dominant_rpr.unwrap_or_default();
+                let mut s = String::with_capacity(ppr.len() + rpr.len() + tr.len() + 64);
+                s.push_str("<w:p>");
+                s.push_str(&ppr);
+                s.push_str("<w:r>");
+                s.push_str(rpr);
+                s.push_str("<w:t xml:space=\"preserve\">");
+                escape_xml_text_into(tr, &mut s);
+                s.push_str("</w:t></w:r></w:p>");
+                edits.push(Edit::Insert(p.end, s));
                 report.written += 1;
             }
             Slot::Cell(c) => {
-                // 插在最后一个 w:p 之后 = 格底追加（单段落格与「原位之后」
-                // 等价）；pPr 取首段的（格内主段样式）。译文独立成段而非
-                // w:br 软换行——软换行会破坏 docx 表格行高语义。
                 if c.has_nested_table {
                     report.skip(units[k].id.clone(), "结构限制（嵌套表格）");
                     continue;
@@ -521,22 +498,17 @@ fn apply_inline(
                     report.skip(units[k].id.clone(), "结构限制（格内无段落）");
                     continue;
                 };
-                let ppr = c.paras[0].ppr.clone().unwrap_or_default();
-                // 译段 run 带全新最小 rPr：固定小字号 sz/szCs = 18 半点 =
-                // 9pt（窄列长译文把表格撑乱的缓解项；不复制原 run 的 rPr——
-                // run 级属性不跨语言复制，字体由主题默认继承）。元素顺序按
-                // OOXML CT_RPr 序列（sz 在 szCs 前），rPr 居 w:r 首位，两个
-                // 子元素即天然合法；固定值不解析 styles.xml 继承链，未来可
-                // 做样式感知（见模块头）。段落级 Inline 不带此 rPr（正文
-                // 整段宽度充足，无需缩字号）。
-                edits.push(Edit::Insert(
-                    last.end,
-                    format!(
-                        "<w:p>{ppr}<w:r><w:rPr><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>\
-                         <w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-                        escape_xml_text(&tr)
-                    ),
-                ));
+                let ppr = c.paras[0].ppr.unwrap_or_default();
+                let mut s = String::with_capacity(ppr.len() + tr.len() + 128);
+                s.push_str("<w:p>");
+                s.push_str(ppr);
+                s.push_str(
+                    "<w:r><w:rPr><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>\
+                     <w:t xml:space=\"preserve\">",
+                );
+                escape_xml_text_into(tr, &mut s);
+                s.push_str("</w:t></w:r></w:p>");
+                edits.push(Edit::Insert(last.end, s));
                 report.written += 1;
             }
         }
@@ -598,7 +570,7 @@ fn strip_sectpr(ppr: &str) -> String {
 /// [`super::apply_edits`] 同款排序 / 守卫）。
 fn apply_translation_only(
     xml: &str,
-    slots: &[Slot],
+    slots: &[Slot<'_>],
     units: &[crate::emit::TranslationUnit],
     map: &HashMap<&str, (&str, Option<&str>)>,
     report: &mut WritebackReport,
@@ -630,7 +602,7 @@ fn apply_translation_only(
 /// [`splice_spans`] 应用）。
 fn translation_only_edits(
     xml: &str,
-    slots: &[Slot],
+    slots: &[Slot<'_>],
     units: &[crate::emit::TranslationUnit],
     map: &HashMap<&str, (&str, Option<&str>)>,
     report: &mut WritebackReport,
@@ -647,37 +619,23 @@ fn translation_only_edits(
                     report.skip(units[k].id.clone(), "结构限制（无文本节点）");
                     continue;
                 }
-                // 快路径判据：段内无内联物件与布局承载元素（tab/br/cr/
-                // noBreakHyphen——旧路径保留其 run，快路径整段替换会删掉；
-                // 分页 br 同为节交替分页语义载
-                // 体，删了破分页）且净荷区间包住全部 `w:t`（后者防御槽位与
-                // 文件漂移，不满足落保真路径，宁漏勿错）
                 let fast = !p.has_non_text_inline
                     && p.wt_spans
                         .iter()
                         .all(|&(s, e)| p.inner_content.0 <= s && e <= p.inner_content.1);
                 if fast {
-                    // 整段净荷替换：pPr 之后到 `</w:p>` 之前 = 单个干净 run
-                    // （主导 rPr 原字节切片 + 恒带 preserve 的合成 `w:t`）。
-                    // 译文样式跟随段内可见字符最多的 run（上下标角标 run 已
-                    // 在解析侧排除参选），不再被段首角标/装饰 run 劫持；段落
-                    // 无内联物件时整段替换零损失。合成 `w:t` 恒带 preserve →
-                    // preserve_space_tag_edit 的条件补对快路径天然满足。
-                    let rpr = p.dominant_rpr.as_deref().unwrap_or_default();
-                    edits.push((
-                        p.inner_content.0,
-                        p.inner_content.1,
-                        format!(
-                            "<w:r>{rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r>",
-                            escape_xml_text(&tr)
-                        ),
-                    ));
+                    let rpr = p.dominant_rpr.unwrap_or_default();
+                    let mut s = String::with_capacity(rpr.len() + tr.len() + 56);
+                    s.push_str("<w:r>");
+                    s.push_str(rpr);
+                    s.push_str("<w:t xml:space=\"preserve\">");
+                    escape_xml_text_into(tr, &mut s);
+                    s.push_str("</w:t></w:r>");
+                    edits.push((p.inner_content.0, p.inner_content.1, s));
                 } else {
-                    // 保真路径（含图/框/域/br/tab 等布局与物件）：维持「首 `w:t` 换译
-                    // 文、其余清空」旧口径——内联物件与书签/域结构字节原样
                     let mut it = p.text_spans.iter();
                     let first = it.next().unwrap();
-                    edits.push((first.0, first.1, escape_xml_text(&tr)));
+                    edits.push((first.0, first.1, escape_xml_text(tr)));
                     edits.extend(raw_tr.and_then(|raw| preserve_space_tag_edit(xml, first.0, raw)));
                     for span in it {
                         edits.push((span.0, span.1, String::new()));
@@ -696,7 +654,7 @@ fn translation_only_edits(
                     report.skip(units[k].id.clone(), "结构限制（无文本节点）");
                     continue;
                 };
-                edits.push((first.0, first.1, escape_xml_text(&tr)));
+                edits.push((first.0, first.1, escape_xml_text(tr)));
                 edits.extend(raw_tr.and_then(|raw| preserve_space_tag_edit(xml, first.0, raw)));
                 for span in it {
                     edits.push((span.0, span.1, String::new()));
@@ -774,14 +732,14 @@ fn w_t_start_tag_span(xml: &str, text_start: usize) -> Option<(usize, usize)> {
 /// `</w:body>`（或尾 sectPr）前的插入编辑，无命中返回空序列（= 原样回写）。
 fn apply_appendix(
     xml: &str,
-    slots: &[Slot],
+    slots: &[Slot<'_>],
     units: &[crate::emit::TranslationUnit],
     map: &HashMap<&str, (&str, Option<&str>)>,
     body_close: usize,
     report: &mut WritebackReport,
 ) -> Vec<Edit> {
     let matched = matched_translations(slots, units, map, report);
-    let mut entries: Vec<String> = Vec::new();
+    let mut entries: Vec<&str> = Vec::new();
     for (k, tr) in matched {
         if matches!(slots[k], Slot::Para(_)) {
             entries.push(tr);
@@ -798,11 +756,10 @@ fn apply_appendix(
         "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr>\
          <w:r><w:t>译文</w:t></w:r></w:p>",
     );
-    for tr in &entries {
-        appendix.push_str(&format!(
-            "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-            escape_xml_text(tr)
-        ));
+    for tr in entries {
+        appendix.push_str("<w:p><w:r><w:t xml:space=\"preserve\">");
+        escape_xml_text_into(tr, &mut appendix);
+        appendix.push_str("</w:t></w:r></w:p>");
     }
     let pos = appendix_insert_pos(xml, body_close);
     vec![Edit::Insert(pos, appendix)]
@@ -1807,16 +1764,16 @@ mod tests {
         // 格文本 / 段落文本都与对应单元不一致 → 全部不命中
         let slots = [
             Slot::Cell(CellSlot {
-                text: "格文本".to_string(),
+                text: "格文本",
                 paras: Vec::new(),
                 has_nested_table: false,
             }),
             Slot::Para(ParaSlot {
                 end: 0,
-                text: "段落文本".to_string(),
+                text: "段落文本",
                 ppr: None,
-                text_spans: Vec::new(),
-                wt_spans: Vec::new(),
+                text_spans: &[],
+                wt_spans: &[],
                 dominant_rpr: None,
                 has_non_text_inline: false,
                 inner_content: (0, 0),
@@ -1847,11 +1804,8 @@ mod tests {
         ];
         let mut report = WritebackReport::default();
         assert_eq!(
-            matched_translations(&slots, &ok_units, &map, &mut report)
-                .iter()
-                .map(|(k, tr)| (*k, tr.as_str()))
-                .collect::<Vec<_>>(),
-            [(0, "格译文"), (1, "段译文")]
+            matched_translations(&slots, &ok_units, &map, &mut report),
+            vec![(0, "格译文"), (1, "段译文")]
         );
         assert!(
             report.skipped.is_empty(),
@@ -2463,7 +2417,7 @@ mod tests {
                 .with_structure_mode(StructureMode::Semantic)
                 .parse_with_spans(&path)
                 .unwrap();
-            let doc = OfficePlugin::default().assemble(&raw);
+            let doc = OfficePlugin::default().assemble_into(raw);
             let units = to_translation_units(&doc);
             let slots = slots_from_sidecar(&units, &sidecar, &xml_str);
             assert_eq!(
@@ -2498,7 +2452,7 @@ mod tests {
             .with_structure_mode(StructureMode::Semantic)
             .parse_with_spans(&in_path)
             .unwrap();
-        let doc = OfficePlugin::default().assemble(&raw);
+        let doc = OfficePlugin::default().assemble_into(raw);
         let page = &doc.pages[0];
         // TABLE_DOC_XML：段(b0) + 表(b1，4 候选格) + 段(b2)
         let para0 = page.blocks[0].source_token.expect("段落块应带信物");

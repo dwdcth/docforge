@@ -156,9 +156,9 @@ impl DocumentEngine {
         // 改块；无该 feature 时 finalize 按值消费，绑定无需 mut（避免
         // unused_mut 告警）
         #[cfg(feature = "lang-detect")]
-        let mut doc = Self::assemble_document(fmt, plugin.as_ref(), &raw);
+        let mut doc = Self::assemble_document(fmt, plugin.as_ref(), raw);
         #[cfg(not(feature = "lang-detect"))]
-        let doc = Self::assemble_document(fmt, plugin.as_ref(), &raw);
+        let doc = Self::assemble_document(fmt, plugin.as_ref(), raw);
         // ③ 组装完成：finalize 统计回填前发出（文档结构已就绪，仅差
         // text_length 等统计字段；无附加标识，通知体空串）
         self.notify(ParsePhase::Assembled, "");
@@ -242,21 +242,22 @@ impl DocumentEngine {
         Ok((fmt, plugin, raw))
     }
 
-    /// ③ 组装段（finalize 之前）：assemble + enrich_meta 后置钩子 +
+    /// ③ 组装段（finalize 之前）：assemble_into（含 enrich_meta）+
     /// file_type 回填 + warnings/language 搬运 extra。parse 与
     /// parse_streaming 共用；返回的 Document 尚未回填统计（finalize 由
     /// 调用方择机执行）。
-    fn assemble_document(fmt: &str, plugin: &dyn FormatPlugin, raw: &RawDoc) -> Document {
-        let mut doc = plugin.assemble(raw);
-        plugin.enrich_meta(raw, &mut doc);
+    fn assemble_document(fmt: &str, plugin: &dyn FormatPlugin, mut raw: RawDoc) -> Document {
+        let warnings = raw.meta.remove("warnings");
+        let language = raw.meta.remove("language");
+        let mut doc = plugin.assemble_into(raw);
         doc.meta.file_type = fmt.to_string();
         // 处理链告警此前只留在 RawDoc.meta 里（随 raw 丢弃），落到 doc.meta.extra 才可见
-        if let Some(w) = raw.meta.get("warnings") {
-            doc.meta.extra.insert("warnings".to_string(), w.clone());
+        if let Some(w) = warnings {
+            doc.meta.extra.insert("warnings".to_string(), w);
         }
         // 语言检测结论（lang-detect 处理能力写入）同样搬到 extra（docforge M2）
-        if let Some(lang) = raw.meta.get("language") {
-            doc.meta.extra.insert("language".to_string(), lang.clone());
+        if let Some(lang) = language {
+            doc.meta.extra.insert("language".to_string(), lang);
         }
         doc
     }
@@ -282,8 +283,7 @@ impl DocumentEngine {
     ///   同样正确，只是受插件解析器现实所限省不掉 RawDoc 阶段。
     pub fn parse_streaming(&self, path: impl AsRef<Path>, sink: PageSink<'_>) -> Result<DocMeta> {
         let (fmt, plugin, raw) = self.run_parse_chain(path.as_ref())?;
-        let mut doc = Self::assemble_document(fmt, plugin.as_ref(), &raw);
-        drop(raw); // 流式：处理链已结束，RawDoc 先于页投递释放（不再双驻留）
+        let mut doc = Self::assemble_document(fmt, plugin.as_ref(), raw);
         // ③ 组装完成：通知点与 parse 一致（finalize 统计回填前发出）
         self.notify(ParsePhase::Assembled, "");
         // ③⁺ 块级语言检测（policy 开关 × feature 双闸）：必须在页投递之前
@@ -295,45 +295,56 @@ impl DocumentEngine {
         }
 
         // ④ 逐页投递：mem::take 消费组装页，sink false 即中止（余页不产）。
-        // 统计幽灵先于投递构建（只克隆 finalize 读取的字段），载荷随 Page
-        // 交给消费方。
+        // 流式统计就地累加（零克隆：不再复制整页 text 或 images）。
         let pages = std::mem::take(&mut doc.pages);
-        let total = pages.len();
-        let mut ghosts: Vec<Page> = Vec::with_capacity(total);
+        let mut stats = StreamingStats::default();
         let mut aborted_at: Option<usize> = None;
         for (i, page) in pages.into_iter().enumerate() {
-            ghosts.push(ghost_page(&page));
+            stats.record(&page);
             if !sink(page) {
                 aborted_at = Some(i + 1);
                 break;
             }
         }
 
-        // ⑤ meta 统计按已投递页回填：构造只含已投递页的临时 Document 复用
-        // finalize 统计逻辑；中止标记附进 warnings（与处理链告警同 "; " 连接）
-        let mut meta_doc = Document { meta: std::mem::take(&mut doc.meta), pages: ghosts };
+        // ⑤ meta 统计按已投递页回填；中止标记附进 warnings（与处理链告警同 "; " 连接）
+        let mut meta = std::mem::take(&mut doc.meta);
+        stats.apply_to(&mut meta);
         if let Some(n) = aborted_at {
-            append_warning(&mut meta_doc.meta.extra, format!("流式消费中止于第 {n} 页"));
+            append_warning(&mut meta.extra, format!("流式消费中止于第 {n} 页"));
         }
-        Ok(meta_doc.finalize().meta)
+        Ok(meta)
     }
 }
 
-/// 统计幽灵页：只保留 [`Document::finalize`] 实际读取的字段（text / images
-/// 的条数与 ocr_text）。块结构与图像字节不驻留——流式投递后载荷随 Page
-/// 交给消费方，引擎侧只留统计骨架。engine 层与 pdf 深度流式共用同一口径。
-pub(crate) fn ghost_page(page: &Page) -> Page {
-    Page {
-        text: page.text.clone(),
-        images: page
+/// 流式解析零克隆统计累加器：口径与 [`Document::finalize`] 完全一致，
+/// 替代旧 `ghost_page`（消除 5MB 页文本与图像 OCR 文本克隆）。
+#[derive(Default)]
+pub(crate) struct StreamingStats {
+    page_count: usize,
+    text_length: usize,
+    image_count: usize,
+    image_text_length: usize,
+}
+
+impl StreamingStats {
+    pub(crate) fn record(&mut self, page: &Page) {
+        self.page_count += 1;
+        self.text_length += page.text.chars().count();
+        self.image_count += page.images.len();
+        self.image_text_length += page
             .images
             .iter()
-            .map(|im| crate::model::Image {
-                ocr_text: im.ocr_text.clone(),
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
+            .filter_map(|im| im.ocr_text.as_deref())
+            .map(|s| s.chars().count())
+            .sum::<usize>();
+    }
+
+    pub(crate) fn apply_to(self, meta: &mut DocMeta) {
+        meta.page_count = self.page_count;
+        meta.text_length = self.text_length;
+        meta.image_count = self.image_count;
+        meta.image_text_length = self.image_text_length;
     }
 }
 

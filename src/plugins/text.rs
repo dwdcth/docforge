@@ -255,6 +255,43 @@ impl FormatPlugin for TextPlugin {
             ..Default::default()
         }
     }
+    fn assemble_into(&self, mut raw: RawDoc) -> Document {
+        let items: Vec<RawTextItem> = raw
+            .pages
+            .first_mut()
+            .map(|p| std::mem::take(&mut p.items))
+            .unwrap_or_default();
+        let total_len: usize = items.iter().map(|i| i.text.len()).sum();
+        let sep_len = items.len().saturating_sub(1) * 2;
+        let mut text = String::with_capacity(total_len + sep_len);
+        for (idx, i) in items.iter().enumerate() {
+            if idx > 0 {
+                text.push_str("\n\n");
+            }
+            text.push_str(&i.text);
+        }
+        let mut blocks: Vec<Block> = Vec::with_capacity(items.len());
+        for i in items {
+            if !i.text.trim().is_empty() {
+                blocks.push(Block {
+                    kind: if i.level.is_some() { BlockKind::Heading } else { BlockKind::Paragraph },
+                    content: i.text,
+                    level: i.level,
+                    source: i.source,
+                    confidence: i.confidence,
+                    ..Default::default()
+                });
+            }
+        }
+        Document {
+            pages: vec![Page {
+                blocks,
+                text,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
 }
 
 /// 原文整体交给插件自解析的解析后端（md / html）。

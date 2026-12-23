@@ -72,17 +72,17 @@ pub fn writeback_txt(
     let in_path = in_path.as_ref();
     let out = out.as_ref();
 
-    // A. 读字节并解码（UTF-8 快路径逐字节保真；其余走解析侧同链）
+    // A. 读字节并解码（UTF-8 快路径消费 Vec<u8> 零拷贝；其余走解析侧同链）
     let bytes = std::fs::read(in_path)
         .map_err(|e| DocError::corrupt(format!("cannot read {}: {e}", in_path.display())))?;
-    let (bom, text) = decode_input(&bytes)?;
+    let (bom, text) = decode_input(bytes)?;
 
     // B. 权威解析（提取侧同管线、同默认规则）拿 id / 文本：复用已解码文本与
     //    单次切分结果，消除二次整文件读取/解码与二次章节切分。
     let lines: Vec<&str> = text.lines().collect();
     let sections = split_chapters_lines(&lines, &ChapterRules::default());
     let raw = TextParseCapability::default().parse_lines(&lines, &sections);
-    let doc = TextPlugin.assemble(&raw);
+    let doc = TextPlugin.assemble_into(raw);
     let units: Vec<_> = crate::emit::to_translation_units(&doc)
         .into_iter()
         // 表格单元格单元（kind = Table）恒久不进 txt 回写：txt 无表格结构
@@ -105,7 +105,7 @@ pub fn writeback_txt(
     }
 
     // D. 块 × 单元按序配对（同一过滤口径）+ 一致性守卫 + 源校验 + 译文查找
-    let mut matched: Vec<(usize, String)> = Vec::new(); // (块序, 译文)，文档序
+    let mut matched: Vec<(usize, &str)> = Vec::new(); // (块序, 借用译文)，文档序
     let mut cursor = 0usize;
     for (k, b) in blocks.iter().enumerate() {
         let t = b.content.trim();
@@ -139,7 +139,7 @@ pub fn writeback_txt(
                 continue;
             }
         }
-        matched.push((k, tr.to_string()));
+        matched.push((k, tr));
         report.written += 1;
     }
 
@@ -159,7 +159,7 @@ pub fn writeback_txt(
                 let mut tail = String::from("\n\n");
                 tail.push_str(APPENDIX_MARK);
                 tail.push_str("\n\n");
-                let trs: Vec<&str> = matched.iter().map(|(_, t)| t.as_str()).collect();
+                let trs: Vec<&str> = matched.iter().map(|(_, t)| *t).collect();
                 tail.push_str(&trs.join("\n\n"));
                 edits.push(Edit::Insert(text.len(), tail));
             }
@@ -175,15 +175,26 @@ pub fn writeback_txt(
     Ok(report)
 }
 
-/// 输入解码：UTF-8（BOM 剥除后）直取；非 UTF-8 走解析侧同链
-/// [`crate::encoding::detect_and_decode`]，lossy 兜底件拒绝（见模块级文档）。
-fn decode_input(bytes: &[u8]) -> Result<(bool, String)> {
-    let (bom, rest) = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        Some(rest) => (true, rest),
-        None => (false, bytes),
-    };
+/// 输入解码：无 BOM 的合法 UTF-8 直接移交 `Vec<u8>`（零拷贝）；BOM 或非 UTF-8 走解码链。
+fn decode_input(bytes: Vec<u8>) -> Result<(bool, String)> {
+    if !bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        match String::from_utf8(bytes) {
+            Ok(s) => return Ok((false, s)),
+            Err(e) => {
+                let raw = e.into_bytes();
+                let (text, name) = crate::encoding::detect_and_decode(&raw);
+                if name == "lossy-utf8" {
+                    return Err(DocError::corrupt(
+                        "txt 非 UTF-8 且解码链未命中（lossy 兜底）：回写拒绝，避免有损转存",
+                    ));
+                }
+                return Ok((false, text));
+            }
+        }
+    }
+    let rest = &bytes[3..];
     if let Ok(s) = std::str::from_utf8(rest) {
-        return Ok((bom, s.to_owned()));
+        return Ok((true, s.to_owned()));
     }
     let (text, name) = crate::encoding::detect_and_decode(rest);
     if name == "lossy-utf8" {
@@ -198,7 +209,7 @@ fn decode_input(bytes: &[u8]) -> Result<(bool, String)> {
 /// 逐行同构（空文件 0 行；`\r\n` 的 `\r` 留在行内容里，重组时按原字节透传）。
 fn line_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(bytes.len() / 64);
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'\n' {
@@ -310,7 +321,7 @@ fn flush(buf: &mut Vec<(usize, &str)>, slots: &mut Vec<TxtSlot>) {
 fn rebuild_edits(
     spans: &[(usize, usize)],
     slots: &[TxtSlot],
-    matched: &[(usize, String)],
+    matched: &[(usize, &str)],
     strategy: BiStrategy,
     edits: &mut Vec<Edit>,
 ) {
@@ -318,14 +329,14 @@ fn rebuild_edits(
     let mut ins_after: BTreeMap<usize, &str> = BTreeMap::new();
     // Only：行区间替换（按起点排序；块区间互不重叠）
     let mut skips: Vec<(usize, usize, &str)> = Vec::new();
-    for (k, tr) in matched {
-        let slot = &slots[*k];
+    for &(k, tr) in matched {
+        let slot = &slots[k];
         match strategy {
             BiStrategy::BilingualInline => {
-                ins_after.insert(slot.end_line - 1, tr.as_str());
+                ins_after.insert(slot.end_line - 1, tr);
             }
             BiStrategy::TranslationOnly => {
-                skips.push((slot.start_line, slot.end_line, tr.as_str()));
+                skips.push((slot.start_line, slot.end_line, tr));
             }
             BiStrategy::OriginalPlusAppendix => unreachable!("已在分支前提前返回"),
         }
