@@ -1,12 +1,13 @@
 # docforge CI：把手动门禁纪律固化为自动强制（纪律来源见 CLAUDE.md「构建与门禁」）
+# 仅在推送 v* tag 时触发（避免日常提交消耗 CI 额度）。
 # 组合面 = 固定组合 + 单 feature 扫描（补集——office 门控 / cli_convert 门控
 # 两类历史 bug 都只在单开组合暴露，固定组合恒含 default 文本族抓不到）。
 name: ci
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags:
+      - 'v*'
 
 env:
   CARGO_TERM_COLOR: always

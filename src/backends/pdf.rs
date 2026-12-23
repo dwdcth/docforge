@@ -308,6 +308,8 @@ struct PendingInterval {
     images: std::vec::IntoIter<image::RgbaImage>,
 }
 
+type TextLayerCache = (Vec<Vec<RawTextItem>>, Vec<Vec<pdf_inspector::TextItem>>);
+
 /// 逐页生产上下文：懒式管线的可变状态（懒提取缓存 / 区间渲染产物 / 取消
 /// 标志 / 告警）。[`parse_pdf`]（全量批式）与 [`parse_streaming`]（深度
 /// 流式）共用同一循环体——单页生产在 [`PageProducer::produce_page`]，
@@ -326,7 +328,7 @@ struct PageProducer<'a> {
     /// 懒提取缓存：首个文字层页到达才一次性全量提取并缓存（取消发生在
     /// 提取前则整段提取算力不发生）。第二项为按页分箱的 Image 占位（1 基页号
     /// 对应下标 `p - 1`），供 `intra_page` O(1) 查找。
-    text_cache: Option<(Vec<Vec<RawTextItem>>, Vec<Vec<pdf_inspector::TextItem>>)>,
+    text_cache: Option<TextLayerCache>,
     /// 懒初始化的 `hayro` PDF 对象（整份 PDF 只读盘解析一次，供多个扫描区间及
     /// `intra_page` 页内分治复用）。
     hayro_pdf: Option<hayro::hayro_syntax::Pdf>,
@@ -653,7 +655,7 @@ fn extract_text_layer(
     path: &Path,
     text_pages: &HashSet<u32>,
     page_count: u32,
-) -> Result<(Vec<Vec<RawTextItem>>, Vec<Vec<pdf_inspector::TextItem>>)> {
+) -> Result<TextLayerCache> {
     let mut lines_by_page: Vec<Vec<RawTextItem>> = vec![Vec::new(); page_count as usize];
     let mut imgs_by_page: Vec<Vec<pdf_inspector::TextItem>> = vec![Vec::new(); page_count as usize];
     if text_pages.is_empty() {

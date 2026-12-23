@@ -1380,6 +1380,8 @@ fn heading_level_from_style(id: &str) -> Option<u8> {
     Some(n.clamp(1, 9))
 }
 
+type ExtractedTable = (Vec<Vec<String>>, Vec<String>, Vec<DocxCellSlot>, usize);
+
 /// 提取 `<w:tbl>` 的行列结构，处理嵌套表；顺带记录本表**直接格**的候选格
 /// 槽位（trim 非空 `w:tc`，文档序——嵌套表的格由递归消费、就地丢弃，其段落
 /// 已按解析侧口径展平进所在格文本）。
@@ -1388,7 +1390,7 @@ fn extract_table_rows<R: std::io::BufRead>(
     reader: &mut Reader<R>,
     styles: &HashMap<String, u8>,
     record_slots: bool,
-) -> Result<(Vec<Vec<String>>, Vec<String>, Vec<DocxCellSlot>, usize)> {
+) -> Result<ExtractedTable> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
     let mut current_cell = String::new();
