@@ -10,7 +10,15 @@
 //! - 输出面向三类消费者：解析/格式转换（JSON / Markdown emit）、OCR
 //!   （置信度与来源进 IR）、翻译（lang-detect、段落级翻译友好 emit，M2+）。
 //!
-//! 本 crate 零第三方运行依赖（仅 serde 用于 JSON 往返）。
+//! # Feature 稳定分层
+//!
+//! - **稳定核心面**：默认文本族（`md`/`csv`/`html`/`rtf`）、Office/ODF/电子书/PDF/
+//!   压缩包解析、统一 IR、双语回写与流式消费（纯 Rust 零 C 依赖，API 稳定）。
+//! - **实验性内置 OCR 扩展面**：`ocr-download` / `ocr-ppocr` / `ocr-indra`（依赖
+//!   早期纯 Rust 推理或 TLS crate，默认关闭、按需 opt-in，经 [`ocr::OcrEngine`]
+//!   trait 与核心层完全解耦）。
+//!
+//! 本 crate 裸核零第三方运行依赖（仅 serde 用于 JSON 往返）。
 //!
 //! # 示例
 //!
